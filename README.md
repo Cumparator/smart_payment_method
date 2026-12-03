@@ -68,6 +68,11 @@ go test ./...
 go run ./cmd/server             # http://localhost:8080/healthz
 ```
 
+Уборщик раз в `SPM_RECONCILER_POLL_INTERVAL` (по умолчанию `30s`) находит
+попытки, оставшиеся в `STARTED` дольше `SPM_STALE_ATTEMPT_AGE` (по умолчанию
+`1m`), и передаёт их на сверку в `RECONCILING`. За один проход обрабатывается до
+`SPM_RECONCILER_BATCH_SIZE` попыток (по умолчанию `100`).
+
 Без локального Go тесты можно запустить в контейнере:
 
 ```bash

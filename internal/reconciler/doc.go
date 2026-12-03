@@ -1,2 +1,3 @@
-// Package reconciler — сверщик платежей в RECONCILING и уборщик зависших попыток STARTED.
+// Package reconciler передаёт зависшие попытки в RECONCILING для сверки
+// исхода с каналом вместо небезопасного повтора.
 package reconciler
