@@ -81,17 +81,18 @@ type Breaker struct {
 	clock    clock.Clock
 	onChange func(Transition)
 
-	mu       sync.Mutex
-	state    State
-	ring     []bool // окно последних исходов в CLOSED, true — неудача
-	head     int
-	filled   int
-	fails    int // неудач в окне
-	consec   int // неудач подряд
-	openedAt time.Time
-	openFor  time.Duration // текущая пауза; растёт после неудачных проб
-	probing  int           // пробных запросов в полёте
-	probeOK  int           // удачных проб подряд
+	mu         sync.Mutex
+	state      State
+	generation uint64
+	ring       []bool // окно последних исходов в CLOSED, true — неудача
+	head       int
+	filled     int
+	fails      int // неудач в окне
+	consec     int // неудач подряд
+	openedAt   time.Time
+	openFor    time.Duration // текущая пауза; растёт после неудачных проб
+	probing    int           // пробных запросов в полёте
+	probeOK    int           // удачных проб подряд
 }
 
 // NewBreaker создаёт предохранитель в состоянии CLOSED. onChange вызывается после
@@ -118,63 +119,102 @@ func (b *Breaker) State() State {
 	return st
 }
 
-// Allow решает, пускать ли запрос в канал. В HALF_OPEN пускает пробные запросы,
-// пока их в полёте меньше Probes; за каждый пущенный нужно вызвать Record или Cancel.
-func (b *Breaker) Allow() bool {
+// breakerPermit ties a completion to the breaker state in which it was admitted.
+// Its fields are protected by the breaker's mutex.
+type breakerPermit struct {
+	breaker    *Breaker
+	generation uint64
+	used       bool
+}
+
+func (b *Breaker) admit() (*breakerPermit, Unavailable) {
 	b.mu.Lock()
 	tr := b.refreshLocked(b.clock.Now())
-	ok := false
-	switch b.state {
-	case Closed:
-		ok = true
-	case HalfOpen:
-		if b.probing < b.cfg.Probes {
+	why := b.unavailableLocked()
+	var permit *breakerPermit
+	if why == "" {
+		if b.state == HalfOpen {
 			b.probing++
-			ok = true
+		}
+		permit = &breakerPermit{breaker: b, generation: b.generation}
+	}
+	b.mu.Unlock()
+	b.emit(tr)
+	return permit, why
+}
+
+func (b *Breaker) unavailableLocked() Unavailable {
+	switch {
+	case b.state == Open:
+		return BreakerOpen
+	case b.state == HalfOpen && (b.probing >= b.cfg.Probes || b.probeOK >= b.cfg.ProbeSuccesses):
+		return ProbeBusy
+	default:
+		return ""
+	}
+}
+
+func (b *Breaker) unavailable() Unavailable {
+	b.mu.Lock()
+	tr := b.refreshLocked(b.clock.Now())
+	why := b.unavailableLocked()
+	b.mu.Unlock()
+	b.emit(tr)
+	return why
+}
+
+// observationPermit tracks an unchecked request in CLOSED only.
+// An unchecked request can never serve as a recovery probe.
+func (b *Breaker) observationPermit() *breakerPermit {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.state != Closed {
+		return nil
+	}
+	return &breakerPermit{breaker: b, generation: b.generation}
+}
+
+func (p *breakerPermit) finish(o channel.ChargeOutcome, cancelled bool) {
+	b := p.breaker
+	b.mu.Lock()
+	if p.used || p.generation != b.generation {
+		b.mu.Unlock()
+		return
+	}
+	p.used = true
+
+	var tr *Transition
+	switch b.state {
+	case HalfOpen:
+		b.probing--
+		if cancelled {
+			tr = b.closeIfRecoveredLocked(b.clock.Now())
+		} else {
+			tr = b.recordProbeLocked(b.clock.Now(), isFailure(o))
+		}
+	case Closed:
+		if !cancelled {
+			tr = b.recordClosedLocked(b.clock.Now(), isFailure(o))
 		}
 	}
 	b.mu.Unlock()
-	b.emit(tr)
-	return ok
-}
-
-// CanAdmit — то же, что Allow, но ничего не занимает: можно ли пустить запрос сейчас.
-func (b *Breaker) CanAdmit() bool {
-	b.mu.Lock()
-	tr := b.refreshLocked(b.clock.Now())
-	ok := b.state == Closed || (b.state == HalfOpen && b.probing < b.cfg.Probes)
-	b.mu.Unlock()
-	b.emit(tr)
-	return ok
-}
-
-// Cancel возвращает пробу, занятую в Allow, если запрос так и не ушёл в канал.
-func (b *Breaker) Cancel() {
-	b.mu.Lock()
-	if b.state == HalfOpen && b.probing > 0 {
-		b.probing--
+	if tr != nil {
+		b.emit([]Transition{*tr})
 	}
-	b.mu.Unlock()
 }
 
-// Record учитывает исход запроса, пущенного через Allow.
+// Record records a completed observation in CLOSED. Recovery probes must use
+// their admission permit so old or unchecked observations cannot close the breaker.
 func (b *Breaker) Record(o channel.ChargeOutcome) {
 	b.mu.Lock()
-	now := b.clock.Now()
-	tr := b.refreshLocked(now)
-	failure := isFailure(o)
-	var t *Transition
-	switch b.state {
-	case Closed:
-		t = b.recordClosedLocked(now, failure)
-	case HalfOpen:
-		t = b.recordProbeLocked(now, failure)
-	}
-	if t != nil {
-		tr = append(tr, *t)
+	var tr *Transition
+	if b.state == Closed {
+		tr = b.recordClosedLocked(b.clock.Now(), isFailure(o))
 	}
 	b.mu.Unlock()
-	b.emit(tr)
+	if tr != nil {
+		b.emit([]Transition{*tr})
+	}
 }
 
 // refreshLocked переводит OPEN в HALF_OPEN, когда пауза прошла.
@@ -216,16 +256,17 @@ func (b *Breaker) recordClosedLocked(now time.Time, failure bool) *Transition {
 }
 
 func (b *Breaker) recordProbeLocked(now time.Time, failure bool) *Transition {
-	if b.probing > 0 {
-		b.probing--
-	}
 	if failure {
 		b.openFor = min(b.openFor*2, b.cfg.MaxOpenFor)
 		t := b.moveLocked(Open, now, fmt.Sprintf("пробный запрос не прошёл, следующая пауза %s", b.openFor))
 		return &t
 	}
 	b.probeOK++
-	if b.probeOK < b.cfg.ProbeSuccesses {
+	return b.closeIfRecoveredLocked(now)
+}
+
+func (b *Breaker) closeIfRecoveredLocked(now time.Time) *Transition {
+	if b.probeOK < b.cfg.ProbeSuccesses || b.probing > 0 {
 		return nil
 	}
 	t := b.moveLocked(Closed, now, fmt.Sprintf("проб подряд прошло: %d", b.probeOK))
@@ -236,6 +277,7 @@ func (b *Breaker) recordProbeLocked(now time.Time, failure bool) *Transition {
 func (b *Breaker) moveLocked(to State, now time.Time, reason string) Transition {
 	t := Transition{ChannelID: b.id, From: b.state, To: to, At: now, Reason: reason}
 	b.state = to
+	b.generation++
 	b.probing, b.probeOK = 0, 0
 	switch to {
 	case Open:

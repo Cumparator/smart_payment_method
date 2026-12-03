@@ -186,14 +186,32 @@ func (w *Worker) process(ctx context.Context, p payment.Payment) error {
 		if slot, why = w.health.TryBegin(dec.ChannelID); why != "" {
 			return w.finish(ctx, p, payment.Received, w.cfg.BusyWait, "канал "+dec.ChannelID+" недоступен: "+string(why))
 		}
+		defer slot.Cancel()
+	}
+
+	var finishRetry func(bool)
+	if w.budget != nil && p.AttemptsCount > 0 {
+		finishRetry = w.budget.ReserveRetry()
+		if finishRetry == nil {
+			if slot != nil {
+				slot.Cancel()
+			}
+			return w.finish(ctx, p, payment.Failed, 0, "бюджет повторов исчерпан")
+		}
+		defer finishRetry(false)
 	}
 
 	// Попытка пишется в БД ДО обращения к каналу: если процесс упадёт посреди
 	// вызова, в БД останется STARTED, и сверщик выяснит исход по ключу попытки.
 	att, err := w.store.StartAttemptWithDecision(prepareCtx, p.ID, dec.ChannelID,
 		&store.RoutingDecision{Strategy: dec.Strategy, Details: dec.Details})
-	if err != nil && slot != nil {
-		slot.Cancel() // запроса в канал не будет
+	if err != nil {
+		if slot != nil {
+			slot.Cancel()
+		}
+		if finishRetry != nil {
+			finishRetry(false)
+		}
 	}
 	switch {
 	case errors.Is(err, store.ErrLiveAttemptExists):
@@ -205,10 +223,12 @@ func (w *Worker) process(ctx context.Context, p payment.Payment) error {
 		return w.release(ctx, p, "записать попытку", err)
 	}
 
-	if att.AttemptNo == 1 && w.budget != nil {
+	cancelPrepare()
+	if finishRetry != nil {
+		finishRetry(true)
+	} else if w.budget != nil {
 		w.budget.RecordFirst()
 	}
-	cancelPrepare()
 	started := w.clock.Now()
 	res := w.charge(ctx, ch, att, p)
 	if slot != nil {
@@ -272,10 +292,6 @@ func (w *Worker) plan(res channel.ChargeResult, attemptNo int) plan {
 		if attemptNo >= payment.MaxAttempts {
 			return plan{attemptTo: payment.AttemptChannelError, paymentTo: payment.Failed,
 				reason: "ошибка канала, попытки исчерпаны: " + res.Reason}
-		}
-		if w.budget != nil && !w.budget.TryRetry() {
-			return plan{attemptTo: payment.AttemptChannelError, paymentTo: payment.Failed,
-				reason: "ошибка канала, бюджет повторов исчерпан: " + res.Reason}
 		}
 		return plan{attemptTo: payment.AttemptChannelError, paymentTo: payment.Received,
 			delay: w.retryDelay(attemptNo), reason: "ошибка канала, повтор в другом канале: " + res.Reason}

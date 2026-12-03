@@ -44,6 +44,7 @@ const (
 	ReasonAboveMaxAmount     ExclusionReason = "above_max_amount"
 	ReasonOutsideSchedule    ExclusionReason = "outside_schedule_utc"
 	ReasonPreviousChannelErr ExclusionReason = "previous_channel_error"
+	ReasonProbeBusy          ExclusionReason = ExclusionReason(health.ProbeBusy)   // пробные запросы ещё выполняются
 	ReasonBreakerOpen        ExclusionReason = ExclusionReason(health.BreakerOpen) // предохранитель отключил канал
 	ReasonOverloaded         ExclusionReason = ExclusionReason(health.Overloaded)  // нет места под новые запросы
 )

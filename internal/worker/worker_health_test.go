@@ -103,12 +103,19 @@ func TestRetryBudgetStopsRetries(t *testing.T) {
 		&fakeChannel{id: "mid"}, &fakeChannel{id: "fast"})
 	f.guard(health.BreakerConfig{ConsecutiveFailures: 100}, health.NewRetryBudget(0.2, 10, 5)) // на старте один повтор
 	f.st.add("p1", 10000, f.clk.Now())
-	f.run(t) // p1 занимает единственный повтор
+	f.run(t)
+	f.clk.Advance(100 * time.Millisecond)
 	f.st.add("p2", 10000, f.clk.Now())
 	f.run(t)
+	if f.st.pay("p1").State != payment.Received || f.st.pay("p2").State != payment.Received {
+		t.Fatal("бюджет проверяется при запуске повтора, оба платежа должны ждать")
+	}
+	f.clk.Advance(2 * time.Second)
+	f.run(t)
+	f.run(t)
 	p1, p2 := f.st.pay("p1"), f.st.pay("p2")
-	if p1.State != payment.Received {
-		t.Fatalf("p1: state %s, ожидался повтор (RECEIVED)", p1.State)
+	if p1.State != payment.Succeeded || p1.AttemptsCount != 2 {
+		t.Fatalf("p1: state %s, попыток %d: первый повтор должен пройти", p1.State, p1.AttemptsCount)
 	}
 	if p2.State != payment.Failed || p2.AttemptsCount != 1 {
 		t.Fatalf("p2: state %s, попыток %d: бюджет исчерпан, повтора быть не должно", p2.State, p2.AttemptsCount)
@@ -130,7 +137,7 @@ func TestRetryBudgetCountsOnlyFirstAttempts(t *testing.T) {
 	f.guard(health.BreakerConfig{ConsecutiveFailures: 100}, budget)
 	f.st.add("p1", 10000, f.clk.Now())
 
-	f.run(t) // первая попытка, ошибка канала, повтор занял бюджет
+	f.run(t) // первая попытка, повтор поставлен в очередь
 	f.clk.Advance(2 * time.Second)
 	f.run(t) // вторая попытка проходит; в бюджет она как «первая» попасть не должна
 	if p := f.st.pay("p1"); p.State != payment.Succeeded {
@@ -234,5 +241,53 @@ func TestNoChannelStillFailsPayment(t *testing.T) {
 	f.run(t)
 	if p := f.st.pay("p1"); p.State != payment.Failed {
 		t.Fatalf("state %s, ожидался FAILED: все каналы отключены", p.State)
+	}
+}
+
+func TestRetryBudgetReleasedWhenAttemptCannotStart(t *testing.T) {
+	f := newFixture(t, &fakeChannel{id: "cheap", results: []channel.ChargeResult{chErr()}},
+		&fakeChannel{id: "mid"}, &fakeChannel{id: "fast"})
+	budget := health.NewRetryBudget(0.2, 10, 5)
+	f.guard(health.BreakerConfig{}, budget)
+	f.st.add("p1", 10000, f.clk.Now())
+	f.run(t)
+	f.clk.Advance(2 * time.Second)
+	f.w.store = refuseStart{f.st}
+	f.run(t)
+	if len(f.chs["mid"].keys) != 0 || !budget.TryRetry() {
+		t.Fatal("повтор без вызова канала израсходовал бюджет")
+	}
+}
+
+func TestPaymentWaitsForRecoveryProbes(t *testing.T) {
+	f := newFixture(t, &fakeChannel{id: "cheap"}, &fakeChannel{id: "mid"}, &fakeChannel{id: "fast"})
+	reg := f.guard(health.BreakerConfig{
+		ConsecutiveFailures: 1, OpenFor: time.Second, Probes: 1, ProbeSuccesses: 1,
+	}, nil)
+	f.w.router = router.New(strategy.Cheapest{}, threeChannels()).WithHealth(reg)
+	for _, id := range []string{"cheap", "mid", "fast"} {
+		reg.Record(id, channel.ChannelError, 0)
+	}
+	f.clk.Advance(time.Second)
+	var probes []*health.Slot
+	for _, id := range []string{"cheap", "mid", "fast"} {
+		slot, why := reg.TryBegin(id)
+		if why != "" {
+			t.Fatalf("канал %s: %s", id, why)
+		}
+		probes = append(probes, slot)
+	}
+	f.st.add("p1", 10000, f.clk.Now())
+	f.run(t)
+	if p := f.st.pay("p1"); p.State != payment.Received || p.AttemptsCount != 0 {
+		t.Fatalf("пока идут пробы, ожидался RECEIVED без попытки: %+v", p)
+	}
+	for _, slot := range probes {
+		slot.Done(channel.Approved, 0)
+	}
+	f.clk.Advance(f.w.cfg.BusyWait)
+	f.run(t)
+	if p := f.st.pay("p1"); p.State != payment.Succeeded || p.AttemptsCount != 1 {
+		t.Fatalf("после успешных проб ожидался SUCCEEDED: %+v", p)
 	}
 }

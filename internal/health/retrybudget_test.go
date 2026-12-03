@@ -128,3 +128,43 @@ func TestRetryBudgetConcurrent(t *testing.T) {
 		t.Fatalf("повторов %d из %d попыток", retries.Load(), total)
 	}
 }
+
+func TestRetryBudgetAccountsForEvictedRetry(t *testing.T) {
+	b := NewRetryBudget(0.2, 5, 5)
+	if !b.TryRetry() {
+		t.Fatal("начальный повтор должен пройти")
+	}
+	for range 4 {
+		b.RecordFirst()
+	}
+	finish := b.ReserveRetry()
+	if finish == nil {
+		t.Fatal("старый повтор выходит из окна, новый должен пройти")
+	}
+	finish(true)
+	if b.filled != 5 || b.retries != 1 || b.TryRetry() {
+		t.Fatal("в окне должен остаться один повтор")
+	}
+}
+
+func TestPendingRetryDoesNotEnterWindowUntilDispatch(t *testing.T) {
+	b := NewRetryBudget(0.2, 10, 5)
+	cancelled := b.ReserveRetry()
+	if cancelled == nil || b.ReserveRetry() != nil {
+		t.Fatal("резерв должен занять единственное свободное место")
+	}
+	cancelled(false)
+	cancelled(true)
+	if b.filled != 0 || b.retries != 0 {
+		t.Fatal("отмена не должна менять окно")
+	}
+	dispatched := b.ReserveRetry()
+	if dispatched == nil {
+		t.Fatal("отмена должна вернуть место")
+	}
+	dispatched(true)
+	dispatched(false)
+	if b.filled != 1 || b.retries != 1 || b.pending != 0 {
+		t.Fatal("отправленный повтор должен попасть в окно ровно один раз")
+	}
+}

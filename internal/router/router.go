@@ -16,7 +16,7 @@ import (
 // ErrNoChannel — не осталось каналов, в которые можно отправить платёж.
 var ErrNoChannel = errors.New("router: нет доступных каналов")
 
-// ErrChannelsBusy — подходящие каналы есть, но все перегружены. Это временно:
+// ErrChannelsBusy — подходящие каналы временно заняты. Это временно:
 // платёж стоит вернуть в очередь, а не завершать неудачей.
 var ErrChannelsBusy = errors.New("router: все подходящие каналы заняты")
 
@@ -111,7 +111,7 @@ func (r *Router) Choose(ctx context.Context, amount int64, exclude []string) (De
 		}
 		if why := r.unavailable(c.ChannelID); why != "" {
 			excluded = append(excluded, excludedInfo{ChannelID: c.ChannelID, Reason: string(why)})
-			busy = busy || why == health.Overloaded
+			busy = busy || why == health.Overloaded || why == health.ProbeBusy
 			continue
 		}
 		cands = append(cands, c)
@@ -158,7 +158,7 @@ func (r *Router) ChoosePayment(ctx context.Context, p payment.Payment, attempts 
 	}
 	if len(decision.Ranked) == 0 {
 		for _, e := range decision.Excluded {
-			if e.Reason == ReasonOverloaded {
+			if e.Reason == ReasonOverloaded || e.Reason == ReasonProbeBusy {
 				return Decision{}, ErrChannelsBusy
 			}
 		}

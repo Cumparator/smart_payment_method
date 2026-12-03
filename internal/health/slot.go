@@ -12,7 +12,8 @@ import (
 type Unavailable string
 
 const (
-	BreakerOpen Unavailable = "breaker_open" // предохранитель отключил канал или идут пробы
+	BreakerOpen Unavailable = "breaker_open" // предохранитель отключил канал
+	ProbeBusy   Unavailable = "probe_busy"   // все места для проб заняты
 	Overloaded  Unavailable = "overloaded"   // все места под одновременные запросы заняты
 )
 
@@ -20,10 +21,10 @@ const (
 // способов: Done, когда канал ответил, или Cancel, если запрос так и не ушёл.
 // Повторные вызовы ничего не делают.
 type Slot struct {
-	r       *Registry
-	id      string
-	breaker *Breaker
-	used    atomic.Bool
+	r      *Registry
+	id     string
+	permit *breakerPermit
+	used   atomic.Bool
 }
 
 // Done закрывает слот ответом канала: исход идёт в статистику и предохранитель.
@@ -35,8 +36,8 @@ func (s *Slot) Done(o channel.ChargeOutcome, latency time.Duration) {
 	s.r.stats(s.id).inflight--
 	s.r.recordLocked(s.id, o, latency)
 	s.r.mu.Unlock()
-	if s.breaker != nil {
-		s.breaker.Record(o)
+	if s.permit != nil {
+		s.permit.finish(o, false)
 	}
 }
 
@@ -46,22 +47,22 @@ func (s *Slot) Cancel() {
 		return
 	}
 	s.r.release(s.id)
-	if s.breaker != nil {
-		s.breaker.Cancel()
+	if s.permit != nil {
+		s.permit.finish("", true)
 	}
 }
 
 // reserveLimited занимает место под запрос, если лимит одновременных запросов
 // канала (см. Register) не исчерпан. Проверка и занятие — одним действием.
-func (r *Registry) reserveLimited(channelID string) (*Slot, bool) {
+func (r *Registry) reserveLimited(channelID string) (*Slot, *Breaker, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	s := r.stats(channelID)
 	if s.maxInflight > 0 && s.inflight >= s.maxInflight {
-		return nil, false
+		return nil, nil, false
 	}
 	s.inflight++
-	return &Slot{r: r, id: channelID, breaker: s.breaker}, true
+	return &Slot{r: r, id: channelID}, s.breaker, true
 }
 
 // reserve занимает место под запрос без проверок.
@@ -70,7 +71,11 @@ func (r *Registry) reserve(channelID string) *Slot {
 	defer r.mu.Unlock()
 	s := r.stats(channelID)
 	s.inflight++
-	return &Slot{r: r, id: channelID, breaker: s.breaker}
+	slot := &Slot{r: r, id: channelID}
+	if s.breaker != nil {
+		slot.permit = s.breaker.observationPermit()
+	}
+	return slot
 }
 
 func (r *Registry) release(channelID string) {
@@ -83,14 +88,17 @@ func (r *Registry) release(channelID string) {
 // и предохранитель не против. При отказе слот nil, а причина в Unavailable.
 // В состоянии HALF_OPEN запрос занимает пробу.
 func (r *Registry) TryBegin(channelID string) (*Slot, Unavailable) {
-	slot, ok := r.reserveLimited(channelID)
+	slot, breaker, ok := r.reserveLimited(channelID)
 	if !ok {
 		return nil, Overloaded
 	}
-	if slot.breaker != nil && !slot.breaker.Allow() {
-		slot.used.Store(true)
-		r.release(channelID)
-		return nil, BreakerOpen
+	if breaker != nil {
+		permit, why := breaker.admit()
+		if why != "" {
+			r.release(channelID)
+			return nil, why
+		}
+		slot.permit = permit
 	}
 	return slot, ""
 }
@@ -102,10 +110,12 @@ func (r *Registry) Unavailable(channelID string) Unavailable {
 	s := r.stats(channelID)
 	b, full := s.breaker, s.maxInflight > 0 && s.inflight >= s.maxInflight
 	r.mu.Unlock()
-	switch {
-	case b != nil && !b.CanAdmit():
-		return BreakerOpen
-	case full:
+	if b != nil {
+		if why := b.unavailable(); why != "" {
+			return why
+		}
+	}
+	if full {
 		return Overloaded
 	}
 	return ""

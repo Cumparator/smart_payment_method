@@ -21,11 +21,16 @@ func newGuarded(t *testing.T, cfg BreakerConfig) (*Registry, *clock.Virtual, *[]
 // charge проводит один запрос через слот и закрывает его исходом o.
 func charge(t *testing.T, r *Registry, id string, o channel.ChargeOutcome) {
 	t.Helper()
+	mustBegin(t, r, id).Done(o, 100*time.Millisecond)
+}
+
+func mustBegin(t *testing.T, r *Registry, id string) *Slot {
+	t.Helper()
 	slot, why := r.TryBegin(id)
 	if why != "" {
 		t.Fatalf("канал %s недоступен: %s", id, why)
 	}
-	slot.Done(o, 100*time.Millisecond)
+	return slot
 }
 
 func TestRegistryWithoutBreakerAlwaysAdmits(t *testing.T) {
@@ -78,10 +83,10 @@ func TestRegistryRecoversThroughProbes(t *testing.T) {
 		t.Fatalf("после паузы состояние %s, причина %q", r.State("A"), r.Unavailable("A"))
 	}
 	slot, _ := r.TryBegin("A")
-	if _, why := r.TryBegin("A"); why != BreakerOpen {
+	if _, why := r.TryBegin("A"); why != ProbeBusy {
 		t.Fatal("пока идёт проба, остальные запросы не пускаем")
 	}
-	if r.Unavailable("A") != BreakerOpen {
+	if r.Unavailable("A") != ProbeBusy {
 		t.Fatal("во время пробы канал выбирать нельзя")
 	}
 	slot.Done(channel.Approved, time.Second)
@@ -237,5 +242,29 @@ func TestTryBeginConcurrentNeverExceedsLimit(t *testing.T) {
 	wg.Wait()
 	if got := admitted.Load(); got != limit {
 		t.Fatalf("пущено %d запросов при лимите %d", got, limit)
+	}
+}
+
+func TestSlotsFromClosedCannotAffectRecoveryProbes(t *testing.T) {
+	r, clk, _ := newGuarded(t, BreakerConfig{
+		ConsecutiveFailures: 1, OpenFor: time.Second, Probes: 1, ProbeSuccesses: 1,
+	})
+	oldResponse := mustBegin(t, r, "A")
+	oldCancel := mustBegin(t, r, "A")
+	mustBegin(t, r, "A").Done(channel.ChannelError, 0)
+	clk.Advance(time.Second)
+
+	oldResponse.Done(channel.Approved, 0)
+	if got := r.State("A"); got != HalfOpen {
+		t.Fatalf("старый ответ изменил состояние на %s", got)
+	}
+	probe := mustBegin(t, r, "A")
+	oldCancel.Cancel()
+	if slot, why := r.TryBegin("A"); slot != nil || why != ProbeBusy {
+		t.Fatalf("старая отмена освободила чужую пробу: %v, %q", slot, why)
+	}
+	probe.Done(channel.Approved, 0)
+	if got := r.State("A"); got != Closed {
+		t.Fatalf("состояние после успешной пробы: %s", got)
 	}
 }

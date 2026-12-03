@@ -17,13 +17,19 @@ func newBreaker(t *testing.T, cfg BreakerConfig) (*Breaker, *clock.Virtual, *[]T
 	return b, clk, &log
 }
 
+func allow(b *Breaker) bool {
+	permit, _ := b.admit()
+	return permit != nil
+}
+
 // probe пускает n удачных пробных запросов по одному.
 func probe(b *Breaker, n int) {
 	for range n {
-		if !b.Allow() {
-			panic("проба не прошла Allow")
+		permit, _ := b.admit()
+		if permit == nil {
+			panic("проба не допущена")
 		}
-		b.Record(channel.Approved)
+		permit.finish(channel.Approved, false)
 	}
 }
 
@@ -37,11 +43,11 @@ func TestBreakerTripsOnConsecutiveFailures(t *testing.T) {
 	b, _, _ := newBreaker(t, BreakerConfig{ConsecutiveFailures: 5})
 
 	fail(b, 4)
-	if b.State() != Closed || !b.Allow() {
+	if b.State() != Closed || !allow(b) {
 		t.Fatal("после 4 неудач канал должен работать")
 	}
 	b.Record(channel.Unknown) // таймаут — тоже неудача
-	if b.State() != Open || b.Allow() {
+	if b.State() != Open || allow(b) {
 		t.Fatalf("после 5 неудач подряд состояние %s, ожидалось OPEN", b.State())
 	}
 }
@@ -99,17 +105,17 @@ func TestBreakerOpenUntilPauseThenOneProbe(t *testing.T) {
 	fail(b, 2)
 
 	clk.Advance(29 * time.Second)
-	if b.State() != Open || b.Allow() {
+	if b.State() != Open || allow(b) {
 		t.Fatal("пауза ещё не прошла, канал должен быть отключён")
 	}
 	clk.Advance(time.Second)
 	if b.State() != HalfOpen {
 		t.Fatalf("после паузы состояние %s, ожидалось HALF_OPEN", b.State())
 	}
-	if !b.Allow() {
+	if !allow(b) {
 		t.Fatal("пробный запрос должен пройти")
 	}
-	if b.Allow() {
+	if allow(b) {
 		t.Fatal("второй запрос во время пробы пускать нельзя")
 	}
 }
@@ -124,7 +130,7 @@ func TestBreakerProbeSuccessCloses(t *testing.T) {
 		t.Fatalf("после 2 проб из 3 состояние %s, ожидалось HALF_OPEN", b.State())
 	}
 	probe(b, 1)
-	if b.State() != Closed || !b.Allow() {
+	if b.State() != Closed || !allow(b) {
 		t.Fatalf("состояние %s, ожидалось CLOSED", b.State())
 	}
 	// после включения счётчики начинаются заново
@@ -139,8 +145,8 @@ func TestBreakerProbeFailureReopens(t *testing.T) {
 	fail(b, 2)
 	clk.Advance(time.Minute)
 
-	b.Allow()
-	b.Record(channel.ChannelError)
+	permit, _ := b.admit()
+	permit.finish(channel.ChannelError, false)
 	if b.State() != Open {
 		t.Fatalf("состояние %s, ожидалось OPEN", b.State())
 	}
@@ -176,11 +182,11 @@ func TestBreakerConcurrentUse(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for i := range 500 {
-				if b.Allow() {
+				if permit, _ := b.admit(); permit != nil {
 					if (i+g)%3 == 0 {
-						b.Record(channel.Approved)
+						permit.finish(channel.Approved, false)
 					} else {
-						b.Record(channel.ChannelError)
+						permit.finish(channel.ChannelError, false)
 					}
 				}
 				_ = b.State()
@@ -203,8 +209,8 @@ func TestBreakerFailedProbeDoublesPauseUpToMax(t *testing.T) {
 		if b.State() != HalfOpen {
 			t.Fatalf("после паузы %s канал не HALF_OPEN", pause*time.Second)
 		}
-		b.Allow()
-		b.Record(channel.ChannelError)
+		permit, _ := b.admit()
+		permit.finish(channel.ChannelError, false)
 	}
 }
 
@@ -212,8 +218,8 @@ func TestBreakerClosingResetsPause(t *testing.T) {
 	b, clk, _ := newBreaker(t, BreakerConfig{ConsecutiveFailures: 1, OpenFor: 10 * time.Second, ProbeSuccesses: 1})
 	fail(b, 1)
 	clk.Advance(10 * time.Second)
-	b.Allow()
-	b.Record(channel.ChannelError) // пауза выросла до 20 с
+	permit, _ := b.admit()
+	permit.finish(channel.ChannelError, false) // пауза выросла до 20 с
 	clk.Advance(20 * time.Second)
 	probe(b, 1) // канал снова включён
 
@@ -229,8 +235,8 @@ func TestBreakerFailureBreaksProbeStreak(t *testing.T) {
 	fail(b, 1)
 	clk.Advance(time.Second)
 	probe(b, 2)
-	b.Allow()
-	b.Record(channel.Unknown) // третья проба — таймаут: серия сорвана
+	permit, _ := b.admit()
+	permit.finish(channel.Unknown, false) // третья проба — таймаут: серия сорвана
 	if b.State() != Open {
 		t.Fatalf("состояние %s, ожидалось OPEN", b.State())
 	}
@@ -246,15 +252,16 @@ func TestBreakerLimitsConcurrentProbes(t *testing.T) {
 	fail(b, 1)
 	clk.Advance(time.Second)
 
-	first, second := b.Allow(), b.Allow()
-	if !first || !second {
+	first, _ := b.admit()
+	second, _ := b.admit()
+	if first == nil || second == nil {
 		t.Fatal("две пробы должны пройти")
 	}
-	if b.Allow() || b.CanAdmit() {
+	if allow(b) || b.unavailable() == "" {
 		t.Fatal("третью пробу пускать нельзя")
 	}
-	b.Record(channel.Approved) // одна проба закончилась, место освободилось
-	if !b.CanAdmit() {
+	first.finish(channel.Approved, false) // одна проба закончилась, место освободилось
+	if b.unavailable() != "" {
 		t.Fatal("после ответа должно быть место для новой пробы")
 	}
 }
@@ -264,33 +271,55 @@ func TestBreakerCancelReturnsProbe(t *testing.T) {
 	fail(b, 1)
 	clk.Advance(time.Second)
 
-	if !b.Allow() {
+	first, _ := b.admit()
+	if first == nil {
 		t.Fatal("проба должна пройти")
 	}
-	b.Cancel() // запрос так и не ушёл в канал
-	if !b.Allow() {
-		t.Fatal("после Cancel проба должна снова быть доступна")
+	first.finish("", true)
+	second, _ := b.admit()
+	if second == nil {
+		t.Fatal("после отмены проба должна снова быть доступна")
 	}
-	b.Cancel()
-	b.Cancel() // лишний Cancel не уводит счётчик в минус
-	if !b.Allow() || b.Allow() {
-		t.Fatal("после лишних Cancel должна быть ровно одна проба")
+	first.finish("", true)
+	if _, why := b.admit(); why != ProbeBusy {
+		t.Fatalf("повторная отмена освободила чужую пробу: %q", why)
 	}
 }
 
 func TestBreakerCanAdmitTakesNothing(t *testing.T) {
 	b, clk, _ := newBreaker(t, BreakerConfig{ConsecutiveFailures: 1, OpenFor: time.Second})
 	fail(b, 1)
-	if b.CanAdmit() {
+	if b.unavailable() == "" {
 		t.Fatal("в OPEN запрос пускать нельзя")
 	}
 	clk.Advance(time.Second)
 	for range 5 {
-		if !b.CanAdmit() {
+		if b.unavailable() != "" {
 			t.Fatal("CanAdmit не должен занимать пробу")
 		}
 	}
-	if !b.Allow() {
+	if !allow(b) {
 		t.Fatal("проба должна быть свободна после CanAdmit")
+	}
+}
+
+func TestBreakerWaitsForOutstandingProbeBeforeClosing(t *testing.T) {
+	b, clk, _ := newBreaker(t, BreakerConfig{
+		ConsecutiveFailures: 1, OpenFor: time.Second, Probes: 2, ProbeSuccesses: 1,
+	})
+	fail(b, 1)
+	clk.Advance(time.Second)
+	first, _ := b.admit()
+	second, _ := b.admit()
+	if first == nil || second == nil {
+		t.Fatal("обе пробы должны пройти")
+	}
+	first.finish(channel.Approved, false)
+	if b.State() != HalfOpen || b.unavailable() != ProbeBusy {
+		t.Fatal("нужно дождаться уже запущенной пробы")
+	}
+	second.finish(channel.ChannelError, false)
+	if b.State() != Open {
+		t.Fatal("неудачная проба должна снова открыть предохранитель")
 	}
 }

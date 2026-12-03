@@ -12,7 +12,7 @@ const (
 // RetryBudget — общий для всех каналов лимит повторных попыток. Когда каналы
 // массово ошибаются, повторы каждого платежа удвоили бы нагрузку на и без того
 // больные каналы; бюджет не даёт повторам занять больше ratio от последних
-// попыток, остальные платежи при ошибке канала сразу заканчиваются неудачей.
+// попыток. Если при запуске повтора места в бюджете нет, платёж завершается неудачей.
 //
 // В окне хранятся последние window попыток: первые и повторные. Повтор
 // разрешён, если после него доля повторов в окне не превысит ratio. Пока попыток
@@ -27,6 +27,7 @@ type RetryBudget struct {
 	head    int
 	filled  int
 	retries int
+	pending int
 }
 
 // NewRetryBudget создаёт бюджет; нулевые и отрицательные параметры заменяются
@@ -51,17 +52,60 @@ func (b *RetryBudget) RecordFirst() {
 	b.mu.Unlock()
 }
 
-// TryRetry занимает повтор в бюджете. Если доля повторов в окне уже на пределе,
-// возвращает false и ничего не занимает.
+// TryRetry records a retry immediately, if the budget allows it.
 func (b *RetryBudget) TryRetry() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	base := max(b.filled+1, b.floor)
-	if float64(b.retries+1) > b.ratio*float64(base)+1e-9 {
+	if !b.canReserveLocked() {
 		return false
 	}
 	b.pushLocked(true)
 	return true
+}
+
+// ReserveRetry reserves capacity while a worker prepares a retry. The returned
+// function records the retry immediately before dispatch, or releases the
+// reservation if preparation fails. Subsequent calls do nothing.
+func (b *RetryBudget) ReserveRetry() (finish func(dispatched bool)) {
+	b.mu.Lock()
+	if !b.canReserveLocked() {
+		b.mu.Unlock()
+		return nil
+	}
+	b.pending++
+	b.mu.Unlock()
+
+	done := false
+	return func(dispatched bool) {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if done {
+			return
+		}
+		done = true
+		b.pending--
+		if dispatched {
+			b.pushLocked(true)
+		}
+	}
+}
+
+func (b *RetryBudget) canReserveLocked() bool {
+	incoming := b.pending + 1
+	if incoming > len(b.ring) {
+		return false
+	}
+	filled := min(b.filled+incoming, len(b.ring))
+	retries := b.retries + incoming
+	// Include the retries that would leave the window as pending retries arrive.
+	evicted := b.filled + incoming - filled
+	oldest := (b.head + len(b.ring) - b.filled) % len(b.ring)
+	for i := range evicted {
+		if b.ring[(oldest+i)%len(b.ring)] {
+			retries--
+		}
+	}
+	return float64(retries) <= b.ratio*float64(max(filled, b.floor))+1e-9
 }
 
 func (b *RetryBudget) pushLocked(retry bool) {

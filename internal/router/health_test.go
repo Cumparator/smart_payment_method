@@ -251,3 +251,23 @@ func TestTriedChannelsAreNotBusy(t *testing.T) {
 		t.Fatalf("ошибка %v: исчерпанные каналы — это ErrNoChannel, а не «заняты»", err)
 	}
 }
+
+func TestRepositoryPathWaitsForRecoveryProbes(t *testing.T) {
+	clk := clock.NewVirtual(healthNow)
+	reg := guarded(clk)
+	for _, id := range []string{"cheap", "solid"} {
+		openBreaker(reg, id)
+	}
+	clk.Advance(time.Minute)
+	for _, id := range []string{"cheap", "solid"} {
+		slot, why := reg.TryBegin(id)
+		if why != "" {
+			t.Fatalf("канал %s: %s", id, why)
+		}
+		defer slot.Cancel()
+	}
+	r := NewRepository(twoChannels(), clk, strategy.Cheapest{}).WithHealth(reg)
+	if _, err := choose(r); !errors.Is(err, ErrChannelsBusy) {
+		t.Fatalf("во время проб ожидалась ErrChannelsBusy, получено %v", err)
+	}
+}
