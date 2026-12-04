@@ -109,7 +109,7 @@ func genPayments(o Options, rng *rand.Rand) []Payment {
 // Моменты сдвигаются случайно на ±3% длительности, чтобы сценарии разных seed не совпадали.
 func addEvents(chs []ChannelSpec, dur time.Duration, rng *rand.Rand) {
 	at := func(frac float64) Dur {
-		return Dur(time.Duration(frac * float64(dur)).Truncate(time.Second))
+		return Dur(frac * float64(dur))
 	}
 	shift := func() float64 { return (rng.Float64() - 0.5) * 0.06 }
 
@@ -118,7 +118,8 @@ func addEvents(chs []ChannelSpec, dur time.Duration, rng *rand.Rand) {
 		switch c.ID {
 		case ChFastExpensive:
 			from := 0.35 + shift()
-			c.Outages = []OutageSpec{{From: at(from), To: at(from + 0.06)}}
+			begin := at(from)
+			c.Outages = []OutageSpec{{From: begin, To: max(begin+1, at(from+0.06))}}
 		case ChBalanced:
 			base, bad := c.ErrorRate, 0.35
 			start, peak, fix := 0.50+shift(), 0.70+shift(), 0.80+shift()

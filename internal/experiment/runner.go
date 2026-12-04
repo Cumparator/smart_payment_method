@@ -1,6 +1,7 @@
 package experiment
 
 import (
+	"container/heap"
 	"context"
 	"fmt"
 	"strings"
@@ -10,99 +11,153 @@ import (
 	"github.com/Cumparator/smart_payment_method/internal/clock"
 	"github.com/Cumparator/smart_payment_method/internal/health"
 	"github.com/Cumparator/smart_payment_method/internal/payment"
+	"github.com/Cumparator/smart_payment_method/internal/reconciler"
 	"github.com/Cumparator/smart_payment_method/internal/simulator"
 	"github.com/Cumparator/smart_payment_method/internal/strategy"
 )
 
-// ReconcileDelay — сколько сверщик выжидает до запроса статуса у канала.
-// Идёт в длительность платежа, но не двигает часы сценария.
 const ReconcileDelay = 30 * time.Second
 
-// AttemptResult — одна попытка платежа.
 type AttemptResult struct {
-	No        int
-	ChannelID string
-	At        time.Duration // смещение от начала сценария
-	Outcome   channel.ChargeOutcome
-	Latency   time.Duration
+	No         int
+	ChannelID  string
+	At         time.Duration
+	Outcome    channel.ChargeOutcome
+	Latency    time.Duration
+	Load       float64
+	Conditions simulator.Conditions
 }
 
-// PaymentResult — итог платежа.
 type PaymentResult struct {
 	ID       string
 	Amount   int64
 	At       time.Duration
-	Final    payment.State // SUCCEEDED или FAILED
+	Final    payment.State
 	Attempts []AttemptResult
 
-	Reconciled bool          // хотя бы одна попытка закончилась UNKNOWN и ушла на сверку
-	ChannelID  string        // канал, через который платёж прошёл; пусто, если не прошёл
-	Fee        float64       // комиссия канала, копейки; 0, если платёж не прошёл
-	Duration   time.Duration // от первой попытки до финала
+	Reconciled           bool
+	ReconciliationChecks int
+	ChannelID            string
+	Fee                  float64
+	Duration             time.Duration // from arrival until final status, including all waiting
 }
 
-// Result — итог прогона одной стратегии на одном сценарии при одном seed.
 type Result struct {
 	Strategy string
 	Seed     int64
 	Payments []PaymentResult
-	Ledgers  map[string][]simulator.Entry // книги списаний каналов
+	Ledgers  map[string][]simulator.Entry
 }
 
-// Run прогоняет сценарий стратегией на виртуальных часах. Каналы отвечают по
-// hash(seed, канал, ключ попытки, время), поэтому при одном seed разные стратегии
-// получают от канала одинаковые ответы на одинаковые вопросы.
-//
-// Платежи обрабатываются по одному, как поток из одного воркера: задержки
-// каналов и сверки считаются в длительности платежа, но часы сценария на них
-// не сдвигаются — платёж целиком происходит в момент своего поступления.
+type simChannel struct {
+	spec     ChannelSpec
+	provider *simulator.Channel
+	ledger   *simulator.MemLedger
+}
+
+type simulatedPayment struct {
+	currency       string
+	failedChannels map[string]bool
+	result         PaymentResult
+}
+
+type run struct {
+	strat                strategy.Strategy
+	start                time.Time
+	clk                  *clock.Virtual
+	reg                  *health.Registry
+	chans                []*simChannel
+	byID                 map[string]*simChannel
+	payments             []simulatedPayment
+	events               eventQueue
+	sequence             uint64
+	waiting              []int
+	scheduleCheckPending bool
+	lastLatency          time.Duration
+}
+
+// Run processes arrivals, responses, retries and reconciliation in virtual
+// time. Requests occupy channel slots until their response event.
 func Run(ctx context.Context, sc Scenario, strat strategy.Strategy, seed int64) (Result, error) {
-	if len(sc.Header.Channels) == 0 {
-		return Result{}, fmt.Errorf("run: в сценарии нет каналов")
+	if len(sc.Header.Channels) == 0 || sc.Header.Duration <= 0 {
+		return Result{}, fmt.Errorf("run: сценарий требует каналы и положительную длительность")
 	}
 	r := &run{
-		strat: strat,
-		start: sc.Header.Start,
-		clk:   clock.NewVirtual(sc.Header.Start),
-		reg:   health.New(health.DefaultWindow),
-		byID:  make(map[string]*simChannel),
-	}
-	sleep := func(_ context.Context, d time.Duration) error {
-		r.lastLatency = d
-		return nil
+		strat: strat, start: sc.Header.Start, clk: clock.NewVirtual(sc.Header.Start),
+		reg: health.New(health.DefaultWindow), byID: make(map[string]*simChannel),
+		payments: make([]simulatedPayment, len(sc.Payments)),
 	}
 	for _, spec := range sc.Header.Channels {
-		if err := spec.Validate(); err != nil {
-			return Result{}, fmt.Errorf("run: %w", err)
+		if spec.Schedule == "" && spec.ID == ChNightOnly {
+			spec.Schedule = "22:00-06:00"
 		}
-		cfg := spec.SimConfig(seed, sc.Header.Start)
-		cfg.Sleep = sleep
+		if err := spec.Validate(); err != nil {
+			return Result{}, err
+		}
+		if _, duplicate := r.byID[spec.ID]; duplicate {
+			return Result{}, fmt.Errorf("run: повторяется ID канала %q", spec.ID)
+		}
+		cfg := spec.SimConfig(seed, r.start)
+		// The channel evaluates and records its response at dispatch. Delay
+		// only controls the time at which the strategy can observe the result.
+		cfg.Sleep = func(ctx context.Context, delay time.Duration) error {
+			r.lastLatency = delay
+			return ctx.Err()
+		}
 		ledger := simulator.NewMemLedger()
-		ch, err := simulator.New(cfg, ledger, r.clk)
+		provider, err := simulator.New(cfg, ledger, r.clk)
 		if err != nil {
 			return Result{}, fmt.Errorf("run: канал %s: %w", spec.ID, err)
 		}
-		c := &simChannel{spec: spec, ch: ch, ledger: ledger}
-		r.chans = append(r.chans, c)
-		r.byID[spec.ID] = c
-		r.reg.Register(spec.ID, ch.Latency(), 0)
+		ch := &simChannel{spec: spec, provider: provider, ledger: ledger}
+		r.chans = append(r.chans, ch)
+		r.byID[spec.ID] = ch
+		limit := spec.MaxInflight
+		if limit == 0 {
+			limit = simulator.DefaultMaxInflight
+		}
+		r.reg.Register(spec.ID, provider.Latency(), limit)
 	}
 
-	res := Result{Strategy: strat.Name(), Seed: seed, Payments: make([]PaymentResult, 0, len(sc.Payments))}
-	var prev Dur
-	for _, p := range sc.Payments {
-		if p.At < prev {
-			return Result{}, fmt.Errorf("run: платёж %s идёт раньше предыдущего, сценарий не упорядочен", p.ID)
+	ids := make(map[string]bool, len(sc.Payments))
+	var previous Dur
+	for i, p := range sc.Payments {
+		if ids[p.ID] || p.ID == "" || p.Amount <= 0 || p.Currency == "" || p.At < previous || p.At >= sc.Header.Duration {
+			return Result{}, fmt.Errorf("run: некорректный, повторный или неупорядоченный платёж %q", p.ID)
 		}
-		prev = p.At
-		pr, err := r.process(ctx, p)
-		if err != nil {
-			return Result{}, fmt.Errorf("run: платёж %s: %w", p.ID, err)
+		ids[p.ID], previous = true, p.At
+		r.payments[i] = simulatedPayment{currency: p.Currency, result: PaymentResult{
+			ID: p.ID, Amount: p.Amount, At: time.Duration(p.At),
+		}}
+		r.enqueue(simEvent{at: time.Duration(p.At), kind: routeEvent, payment: i})
+	}
+	for len(r.events) > 0 {
+		if err := ctx.Err(); err != nil {
+			return Result{}, err
 		}
-		res.Payments = append(res.Payments, pr)
+		next := heap.Pop(&r.events).(simEvent)
+		r.clk.Advance(r.start.Add(next.at).Sub(r.clk.Now()))
+		switch next.kind {
+		case responseEvent:
+			r.handleResponse(next)
+		case reconcileEvent:
+			if err := r.reconcile(ctx, next); err != nil {
+				return Result{}, err
+			}
+		case routeEvent:
+			if err := r.route(ctx, next); err != nil {
+				return Result{}, err
+			}
+		case scheduleEvent:
+			r.scheduleCheckPending = false
+			r.wakeWaiting(next.at)
+		}
 	}
 
-	res.Ledgers = make(map[string][]simulator.Entry, len(r.chans))
+	res := Result{Strategy: strat.Name(), Seed: seed, Payments: make([]PaymentResult, 0, len(r.payments)), Ledgers: make(map[string][]simulator.Entry)}
+	for _, p := range r.payments {
+		res.Payments = append(res.Payments, p.result)
+	}
 	for _, c := range r.chans {
 		entries, err := c.ledger.Entries(ctx, c.spec.ID)
 		if err != nil {
@@ -113,109 +168,184 @@ func Run(ctx context.Context, sc Scenario, strat strategy.Strategy, seed int64) 
 	return res, nil
 }
 
-type simChannel struct {
-	spec   ChannelSpec
-	ch     *simulator.Channel
-	ledger *simulator.MemLedger
-}
-
-type run struct {
-	strat strategy.Strategy
-	start time.Time
-	clk   *clock.Virtual
-	reg   *health.Registry
-	chans []*simChannel
-	byID  map[string]*simChannel
-
-	lastLatency time.Duration // задержка последнего вызова канала, выставляется Sleep
-}
-
-func (r *run) advanceTo(offset time.Duration) {
-	if d := r.start.Add(offset).Sub(r.clk.Now()); d > 0 {
-		r.clk.Advance(d)
+func (r *run) route(ctx context.Context, e simEvent) error {
+	p := &r.payments[e.payment]
+	if len(p.result.Attempts) >= payment.MaxAttempts {
+		p.finish(e.at, nil)
+		return nil
 	}
-}
-
-// process проводит платёж по правилам боевого потока: не больше MaxAttempts
-// попыток; CHANNEL_ERROR — следующая попытка в другом канале; DECLINED — конец;
-// UNKNOWN — платёж на сверку, канал не меняется, пока статус не выяснен.
-func (r *run) process(ctx context.Context, p Payment) (PaymentResult, error) {
-	r.advanceTo(time.Duration(p.At))
-	pr := PaymentResult{ID: p.ID, Amount: p.Amount, At: time.Duration(p.At), Final: payment.Failed}
-	failed := make(map[string]bool) // каналы, давшие CHANNEL_ERROR по этому платежу
-	var elapsed time.Duration
-
-	settle := func(c *simChannel) {
-		pr.Final, pr.ChannelID, pr.Fee = payment.Succeeded, c.spec.ID, c.spec.Tariff().Fee(p.Amount)
-	}
-
-	for no := 1; no <= payment.MaxAttempts; no++ {
-		cands := make([]strategy.Candidate, 0, len(r.chans))
-		for _, c := range r.chans {
-			if !failed[c.spec.ID] {
-				cands = append(cands, r.reg.Candidate(c.spec.ID, c.spec.Tariff()))
-			}
-		}
-		if len(cands) == 0 {
-			break
-		}
-		c := r.byID[strategy.Rank(r.strat, p.Amount, cands)[0].ChannelID]
-		key := payment.Attempt{PaymentID: p.ID, AttemptNo: no}.ChannelKey()
-
-		r.lastLatency = 0
-		cr, err := c.ch.Charge(ctx, key, p.Amount, p.Currency)
-		if err != nil {
-			return pr, err
-		}
-		r.reg.Record(c.spec.ID, cr.Outcome, r.lastLatency)
-		pr.Attempts = append(pr.Attempts, AttemptResult{
-			No: no, ChannelID: c.spec.ID, At: pr.At + elapsed, Outcome: cr.Outcome, Latency: r.lastLatency,
-		})
-		elapsed += r.lastLatency
-
-		switch cr.Outcome {
-		case channel.Approved:
-			settle(c)
-		case channel.Declined:
-			// бизнес-отказ окончателен
-		case channel.ChannelError:
-			failed[c.spec.ID] = true
+	var candidates []strategy.Candidate
+	busy := false
+	for _, ch := range r.chans {
+		id := ch.spec.ID
+		if p.failedChannels[id] {
 			continue
-		case channel.Unknown:
-			pr.Reconciled = true
-			elapsed += ReconcileDelay
-			st, err := c.ch.Status(ctx, key)
-			if err != nil {
-				return pr, err
-			}
-			switch st.Outcome {
-			case channel.StatusApproved:
-				settle(c)
-			case channel.StatusNotFound:
-				// деньги не списаны: отменяем ключ и запускаем платёж заново
-				if _, err := c.ch.Cancel(ctx, key); err != nil {
-					return pr, err
-				}
-				continue
-			}
 		}
-		break
+		open, err := channel.WithinSchedule(ch.spec.Schedule, r.clk.Now())
+		if err != nil {
+			return err
+		}
+		if !open {
+			continue
+		}
+		if r.reg.Unavailable(id) == health.Overloaded {
+			busy = true
+			continue
+		}
+		candidates = append(candidates, r.reg.Candidate(id, ch.spec.Tariff()))
 	}
-	pr.Duration = elapsed
-	return pr, nil
+	if len(candidates) == 0 {
+		if busy {
+			r.waiting = append(r.waiting, e.payment)
+			if !r.scheduleCheckPending {
+				nextMinute := r.clk.Now().Truncate(time.Minute).Add(time.Minute)
+				r.enqueue(simEvent{at: nextMinute.Sub(r.start), kind: scheduleEvent})
+				r.scheduleCheckPending = true
+			}
+		} else {
+			p.finish(e.at, nil)
+		}
+		return nil
+	}
+
+	choice := strategy.Rank(r.strat, p.result.Amount, candidates)[0]
+	ch := r.byID[choice.ChannelID]
+	slot, why := r.reg.TryBegin(choice.ChannelID)
+	if why != "" {
+		return fmt.Errorf("run: канал %s: %s", choice.ChannelID, why)
+	}
+
+	no := len(p.result.Attempts) + 1
+	key := payment.Attempt{PaymentID: p.result.ID, AttemptNo: no}.ChannelKey()
+	conditions := ch.provider.ConditionsAt(r.clk.Now())
+	r.lastLatency = 0
+	charge, err := ch.provider.Charge(ctx, key, p.result.Amount, p.currency)
+	if err != nil {
+		slot.Cancel()
+		return fmt.Errorf("run: платёж %s: %w", p.result.ID, err)
+	}
+	p.result.Attempts = append(p.result.Attempts, AttemptResult{
+		No: no, ChannelID: choice.ChannelID, At: e.at, Outcome: charge.Outcome,
+		Latency: r.lastLatency, Load: choice.Load, Conditions: conditions,
+	})
+	r.enqueue(simEvent{at: e.at + r.lastLatency, kind: responseEvent, payment: e.payment, slot: slot})
+	return nil
 }
 
-// chargedByPayment считает по книгам каналов, сколько раз с каждого платежа
-// списаны деньги. Ключ записи имеет вид "<payment_id>:<attempt_no>".
+func (r *run) handleResponse(e simEvent) {
+	p := &r.payments[e.payment]
+	a := p.result.Attempts[len(p.result.Attempts)-1]
+	e.slot.Done(a.Outcome, a.Latency)
+	r.wakeWaiting(e.at)
+	switch a.Outcome {
+	case channel.Approved:
+		p.finish(e.at, r.byID[a.ChannelID])
+	case channel.ChannelError:
+		if p.failedChannels == nil {
+			p.failedChannels = make(map[string]bool)
+		}
+		p.failedChannels[a.ChannelID] = true
+		delay := time.Second << (a.No - 1)
+		r.enqueue(simEvent{at: e.at + delay, kind: routeEvent, payment: e.payment})
+	case channel.Unknown:
+		p.result.Reconciled = true
+		r.enqueue(simEvent{at: e.at + ReconcileDelay, kind: reconcileEvent, payment: e.payment})
+	default:
+		p.finish(e.at, nil)
+	}
+}
+
+func (r *run) reconcile(ctx context.Context, e simEvent) error {
+	p := &r.payments[e.payment]
+	a := p.result.Attempts[len(p.result.Attempts)-1]
+	ch := r.byID[a.ChannelID]
+	key := payment.Attempt{PaymentID: p.result.ID, AttemptNo: a.No}.ChannelKey()
+	p.result.ReconciliationChecks++
+	status, err := reconciler.Resolve(ctx, ch.provider, key)
+	if err != nil {
+		return fmt.Errorf("run: сверка %s: %w", p.result.ID, err)
+	}
+	switch status {
+	case channel.StatusApproved:
+		p.finish(e.at, ch)
+	case channel.StatusCancelled:
+		r.enqueue(simEvent{at: e.at, kind: routeEvent, payment: e.payment})
+	default:
+		p.finish(e.at, nil)
+	}
+	return nil
+}
+
+func (p *simulatedPayment) finish(at time.Duration, ch *simChannel) {
+	p.result.Duration = at - p.result.At
+	p.result.Final = payment.Failed
+	if ch != nil {
+		p.result.Final = payment.Succeeded
+		p.result.ChannelID = ch.spec.ID
+		p.result.Fee = ch.spec.Tariff().Fee(p.result.Amount)
+	}
+}
+
+func (r *run) wakeWaiting(at time.Duration) {
+	for _, i := range r.waiting {
+		r.enqueue(simEvent{at: at, kind: routeEvent, payment: i})
+	}
+	r.waiting = r.waiting[:0]
+}
+
+func (r *run) enqueue(e simEvent) {
+	e.sequence = r.sequence
+	r.sequence++
+	heap.Push(&r.events, e)
+}
+
+type eventKind uint8
+
+const (
+	responseEvent eventKind = iota
+	reconcileEvent
+	scheduleEvent
+	routeEvent
+)
+
+type simEvent struct {
+	at       time.Duration
+	kind     eventKind
+	payment  int
+	sequence uint64
+	slot     *health.Slot
+}
+type eventQueue []simEvent
+
+func (q eventQueue) Len() int { return len(q) }
+func (q eventQueue) Less(i, j int) bool {
+	if q[i].at != q[j].at {
+		return q[i].at < q[j].at
+	}
+	if q[i].kind != q[j].kind {
+		return q[i].kind < q[j].kind
+	}
+	return q[i].sequence < q[j].sequence
+}
+func (q eventQueue) Swap(i, j int) { q[i], q[j] = q[j], q[i] }
+func (q *eventQueue) Push(e any)   { *q = append(*q, e.(simEvent)) }
+func (q *eventQueue) Pop() any {
+	last := len(*q) - 1
+	e := (*q)[last]
+	(*q)[last] = simEvent{}
+	*q = (*q)[:last]
+	return e
+}
+
 func (r Result) chargedByPayment() map[string]int {
 	out := make(map[string]int)
 	for _, entries := range r.Ledgers {
 		for _, e := range entries {
-			if e.Status != simulator.Charged {
-				continue
+			if e.Status == simulator.Charged {
+				if i := strings.LastIndexByte(e.Key, ':'); i >= 0 {
+					out[e.Key[:i]]++
+				}
 			}
-			id := e.Key[:strings.LastIndexByte(e.Key, ':')]
-			out[id]++
 		}
 	}
 	return out

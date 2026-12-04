@@ -197,3 +197,71 @@ func TestRunOutageStopsApprovals(t *testing.T) {
 		}
 	}
 }
+
+func TestRetryUsesConditionsAtDispatch(t *testing.T) {
+	first := spec("A", 0.001)
+	first.ErrorRate = 1
+	night := spec("B", 0.002)
+	night.Schedule = "22:00-06:00"
+	outage := spec("C", 0.003)
+	outage.Outages = []OutageSpec{{From: Dur(time.Second), To: Dur(5 * time.Second)}}
+	sc := handmade(1, first, night, outage, spec("D", 0.004))
+	sc.Header.Start = time.Date(2026, 1, 1, 5, 59, 59, 0, time.UTC)
+	p := mustRun(t, sc, strategy.Cheapest{}, 1).Payments[0]
+	if p.Final != payment.Succeeded || p.ChannelID != "D" || len(p.Attempts) != 3 {
+		t.Fatalf("payment: %+v", p)
+	}
+	second := p.Attempts[1]
+	if second.ChannelID != "C" || second.At != 1100*time.Millisecond || !second.Conditions.Outage || second.Outcome != channel.ChannelError {
+		t.Fatalf("retry should skip the closed night channel and encounter the new outage: %+v", second)
+	}
+}
+
+func TestOverlappingRequestsAffectExpectedCost(t *testing.T) {
+	a, b := spec("A", 0.001), spec("B", 0.002)
+	a.MaxInflight, b.MaxInflight = 2, 2
+	sc := handmade(2, a, b)
+	sc.Payments[1].At = 0
+
+	cheap := mustRun(t, sc, strategy.Cheapest{}, 1)
+	if p := cheap.Payments[1]; p.ChannelID != "A" || p.Attempts[0].Load != 0.5 {
+		t.Fatalf("second cheapest payment should see one of two slots in use: %+v", p)
+	}
+	expected := mustRun(t, sc, strategy.ExpectedCost{LoadPenalty: 1000}, 1)
+	if p := expected.Payments[1]; p.ChannelID != "B" || p.Attempts[0].At != 0 {
+		t.Fatalf("second expected-cost payment should choose the free channel: %+v", p)
+	}
+}
+
+func TestReportAfterChannelQueue(t *testing.T) {
+	ch := spec("A", 0.01)
+	ch.MaxInflight = 1
+	sc := handmade(2, ch)
+	sc.Payments[1].At = 0
+	report, err := Compare(context.Background(), sc, strategy.Cheapest{}, strategy.DefaultExpectedCost(), 4, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(report.Runs) != 3 || report.Runs[2].Seed != 6 {
+		t.Fatalf("paired runs: %+v", report.Runs)
+	}
+	for _, m := range report.Summary {
+		if m.Payments != 6 || m.SuccessRate != 1 || m.Attempts != 6 ||
+			m.TotalFeeKopecks != 6000 || m.P95Milliseconds != 200 {
+			t.Fatalf("summary: %+v", m)
+		}
+	}
+}
+
+func TestReportCountsReconciliations(t *testing.T) {
+	ch := spec("A", 0.01)
+	ch.TimeoutRate, ch.TimeoutChargeRate = 1, 1
+	report, err := Compare(context.Background(), handmade(2, ch), strategy.Cheapest{}, strategy.DefaultExpectedCost(), 1, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := report.Summary[0]
+	if m.ReconciledPayments != 4 || m.ReconciliationChecks != 4 || m.Succeeded != 4 {
+		t.Fatalf("summary: %+v", m)
+	}
+}

@@ -1,82 +1,84 @@
-// Command experiment — прогон одного сценария обеими стратегиями на виртуальных
-// часах. Каналы отвечают одинаково, поэтому разница в итогах вызвана только
-// выбором канала.
+// Command experiment compares both strategies across paired random seeds.
 package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"os"
+	"os/signal"
 	"text/tabwriter"
-	"time"
 
 	"github.com/Cumparator/smart_payment_method/internal/experiment"
-	"github.com/Cumparator/smart_payment_method/internal/payment"
 	"github.com/Cumparator/smart_payment_method/internal/strategy"
 )
 
 func main() {
-	scenarioPath := flag.String("scenario", "", "файл сценария .jsonl (cmd/scenariogen)")
-	seed := flag.Int64("seed", 1, "seed прогона: от него зависят ответы каналов")
+	scenario := flag.String("scenario", "", "сценарий JSONL")
+	seed := flag.Int64("seed", 1, "первый seed сравнения")
+	runs := flag.Int("runs", 30, "число парных прогонов")
+	out := flag.String("out", "", "сохранить JSON-отчёт в файл; - для stdout")
 	flag.Parse()
-
-	if *scenarioPath == "" {
-		log.Fatal("укажите сценарий: -scenario scenarios/mixed-1.jsonl")
+	if *scenario == "" {
+		log.Fatal("укажите -scenario")
 	}
-	f, err := os.Open(*scenarioPath)
+
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer cancel()
+	report, err := compare(ctx, *scenario, *seed, *runs)
 	if err != nil {
 		log.Fatal(err)
 	}
-	sc, err := experiment.Read(f)
-	f.Close()
-	if err != nil {
-		log.Fatalf("%s: %v", *scenarioPath, err)
-	}
-
-	strategies := []strategy.Strategy{
-		strategy.Cheapest{},
-		// Параметры ExpectedCost стартовые, не подобранные.
-		strategy.ExpectedCost{FailurePenalty: 5_000, SecondCost: 50, LoadThreshold: 0.7, LoadPenalty: 1_000},
-	}
-
-	fmt.Printf("Сценарий %s: %d платежей, %d каналов, %s; seed прогона: %d\n\n",
-		*scenarioPath, len(sc.Payments), len(sc.Header.Channels), time.Duration(sc.Header.Duration), *seed)
-
-	ctx := context.Background()
-	results := make([]experiment.Result, len(strategies))
-	tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "Стратегия\tУспешно\tНе прошло\tПопыток")
-	for i, s := range strategies {
-		res, err := experiment.Run(ctx, sc, s, *seed)
-		if err != nil {
-			log.Fatalf("%s: %v", s.Name(), err)
+	if *out == "-" {
+		if err := writeJSON(os.Stdout, report); err != nil {
+			log.Fatal(err)
 		}
-		results[i] = res
-		succeeded, failed, attempts := totals(res)
-		fmt.Fprintf(tw, "%s\t%d\t%d\t%d\n", s.Name(), succeeded, failed, attempts)
+		return
 	}
-	if err := tw.Flush(); err != nil {
-		log.Fatal(err)
+	if *out != "" {
+		f, err := os.Create(*out)
+		if err != nil {
+			log.Fatal(err)
+		}
+		writeErr := writeJSON(f, report)
+		closeErr := f.Close()
+		if writeErr != nil {
+			log.Fatal(writeErr)
+		}
+		if closeErr != nil {
+			log.Fatal(closeErr)
+		}
 	}
 
-	ag := experiment.CompareAnswers(results[0], results[1])
-	fmt.Printf("\nОдинаковых вопросов к каналам (канал + ключ попытки): %d, ответили по-разному: %d\n", ag.Common, ag.Different)
-	if ag.Different != 0 {
-		log.Fatal("каналы отвечают по-разному: сравнение стратегий некорректно")
+	fmt.Printf("Сценарий %s, парных прогонов %d\n", *scenario, len(report.Runs))
+	table := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(table, "Стратегия\tПлатежи\tУспех, %\tКомиссия/успех, коп.\tp95, мс\tСверки")
+	for _, m := range report.Summary {
+		fmt.Fprintf(table, "%s\t%d\t%.2f\t%.2f\t%.2f\t%d\n", m.Strategy, m.Payments, 100*m.SuccessRate, m.FeePerSuccessKopecks, m.P95Milliseconds, m.ReconciliationChecks)
+	}
+	if err := table.Flush(); err != nil {
+		log.Fatal(err)
 	}
 }
 
-// totals считает успешные и неуспешные платежи и все попытки прогона.
-func totals(r experiment.Result) (succeeded, failed, attempts int) {
-	for _, p := range r.Payments {
-		if p.Final == payment.Succeeded {
-			succeeded++
-		} else {
-			failed++
-		}
-		attempts += len(p.Attempts)
+func compare(ctx context.Context, path string, seed int64, runs int) (experiment.Report, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return experiment.Report{}, err
 	}
-	return succeeded, failed, attempts
+	defer f.Close()
+	sc, err := experiment.Read(f)
+	if err != nil {
+		return experiment.Report{}, fmt.Errorf("%s: %w", path, err)
+	}
+	return experiment.Compare(ctx, sc, strategy.Cheapest{}, strategy.DefaultExpectedCost(), seed, runs)
+}
+
+func writeJSON(w io.Writer, report experiment.Report) error {
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	return enc.Encode(report)
 }

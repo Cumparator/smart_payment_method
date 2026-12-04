@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Cumparator/smart_payment_method/internal/channel"
 	"github.com/Cumparator/smart_payment_method/internal/clock"
 	"github.com/Cumparator/smart_payment_method/internal/payment"
 	"github.com/Cumparator/smart_payment_method/internal/store"
@@ -206,13 +207,13 @@ func TestIsWithinScheduleBoundariesAndInvalidInput(t *testing.T) {
 				t.Fatal(err)
 			}
 			now := time.Date(2026, 11, 5, parsed.Hour(), parsed.Minute(), 0, 0, time.UTC)
-			got, err := isWithinSchedule("22:00-06:00", now)
+			got, err := channel.WithinSchedule("22:00-06:00", now)
 			if err != nil || got != tc.want {
 				t.Fatalf("isWithinSchedule = %v, %v; want %v", got, err, tc.want)
 			}
 		})
 	}
-	if _, err := isWithinSchedule("not-a-schedule", time.Now()); err == nil {
+	if _, err := channel.WithinSchedule("not-a-schedule", time.Now()); err == nil {
 		t.Fatal("expected malformed schedule error")
 	}
 }

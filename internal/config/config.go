@@ -16,6 +16,10 @@ type Config struct {
 	ReconcilerInterval  time.Duration
 	StaleAttemptAfter   time.Duration
 	ReconcilerBatchSize int
+	Workers             int
+	ChargeTimeout       time.Duration
+	PersistTimeout      time.Duration
+	ReconcileDelay      time.Duration
 }
 
 // Load читает конфигурацию из переменных окружения.
@@ -33,6 +37,24 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 
+	workers, err := intEnv("SPM_WORKERS", 1)
+	if err != nil {
+		return Config{}, err
+	}
+	chargeTimeout, err := durationEnv("SPM_CHARGE_TIMEOUT", 10*time.Second)
+	if err != nil {
+		return Config{}, err
+	}
+	persistTimeout, err := durationEnv("SPM_WORKER_PERSIST_TIMEOUT", 5*time.Second)
+	if err != nil {
+		return Config{}, err
+	}
+
+	reconcileDelay, err := durationEnv("SPM_RECONCILE_DELAY", 5*time.Second)
+	if err != nil {
+		return Config{}, err
+	}
+
 	c := Config{
 		Addr:                getenv("SPM_ADDR", ":8080"),
 		Database:            getenv("SPM_DATABASE_URL", "postgres://spm:spm@localhost:5432/spm?sslmode=disable"),
@@ -40,6 +62,10 @@ func Load() (Config, error) {
 		ReconcilerInterval:  reconcilerInterval,
 		StaleAttemptAfter:   staleAttemptAfter,
 		ReconcilerBatchSize: reconcilerBatchSize,
+		Workers:             workers,
+		ChargeTimeout:       chargeTimeout,
+		PersistTimeout:      persistTimeout,
+		ReconcileDelay:      reconcileDelay,
 	}
 	if c.Addr == "" {
 		return c, fmt.Errorf("SPM_ADDR не может быть пустым")

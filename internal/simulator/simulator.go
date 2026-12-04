@@ -4,12 +4,14 @@ import (
 	"context"
 	"fmt"
 	"hash/fnv"
-	"sync"
 	"time"
 
 	"github.com/Cumparator/smart_payment_method/internal/channel"
 	"github.com/Cumparator/smart_payment_method/internal/clock"
 )
+
+// DefaultMaxInflight is the simulator's default parallel request limit.
+const DefaultMaxInflight = 8
 
 // Config — параметры имитатора. Доли задаются в 0..1, их сумма не больше 1;
 // остаток — доля одобренных списаний.
@@ -31,8 +33,9 @@ type Config struct {
 
 	// Drift — изменение ErrorRate во времени; если задан, ErrorRate не используется.
 	// Start — точка отсчёта, по умолчанию время создания канала по его часам.
-	Drift []DriftPoint
-	Start time.Time
+	Drift    []DriftPoint
+	Start    time.Time
+	OutageAt func(time.Time) bool
 }
 
 func (c Config) validate() error {
@@ -67,9 +70,6 @@ type Channel struct {
 	cfg    Config
 	ledger Ledger
 	clock  clock.Clock
-
-	mu       sync.Mutex
-	declined map[string]bool
 }
 
 var _ channel.PaymentChannel = (*Channel)(nil)
@@ -84,7 +84,7 @@ func New(cfg Config, ledger Ledger, clk clock.Clock) (*Channel, error) {
 	if cfg.Start.IsZero() {
 		cfg.Start = clk.Now()
 	}
-	return &Channel{cfg: cfg, ledger: ledger, clock: clk, declined: make(map[string]bool)}, nil
+	return &Channel{cfg: cfg, ledger: ledger, clock: clk}, nil
 }
 
 func (c *Channel) ID() string { return c.cfg.ID }
@@ -94,9 +94,20 @@ func (c *Channel) Tariff() channel.Tariff { return c.cfg.Tariff }
 // Latency — типичная задержка ответа канала.
 func (c *Channel) Latency() time.Duration { return c.cfg.Latency + c.cfg.Jitter/2 }
 
-// ErrorRateAt — истинная доля технических ошибок в момент t. Стратегиям
-// недоступна; нужна эксперименту для сравнения с «оракулом».
-func (c *Channel) ErrorRateAt(t time.Time) float64 { return c.cfg.errorRateAt(t) }
+// Conditions are the exogenous channel state used to evaluate a seeded draw.
+type Conditions struct {
+	ErrorRate float64
+	Outage    bool
+}
+
+func (c *Channel) ConditionsAt(t time.Time) Conditions {
+	if c.cfg.OutageAt != nil && c.cfg.OutageAt(t) {
+		return Conditions{ErrorRate: 1, Outage: true}
+	}
+	return Conditions{ErrorRate: c.cfg.errorRateAt(t)}
+}
+
+func (c *Channel) ErrorRateAt(t time.Time) float64 { return c.ConditionsAt(t).ErrorRate }
 
 func (c *Channel) Charge(ctx context.Context, key string, amount int64, _ string) (channel.ChargeResult, error) {
 	res, err := c.process(ctx, key, amount)
@@ -123,8 +134,12 @@ func (c *Channel) process(ctx context.Context, key string, amount int64) (channe
 		return res, err
 	}
 
+	conditions := c.ConditionsAt(c.clock.Now())
+	if conditions.Outage {
+		return channel.ChargeResult{Outcome: channel.ChannelError, Reason: "provider outage"}, nil
+	}
 	r := c.roll(key, "outcome")
-	errRate := c.cfg.errorRateAt(c.clock.Now())
+	errRate := conditions.ErrorRate
 	switch {
 	case r < c.cfg.TimeoutRate:
 		if c.roll(key, "timeout") < c.cfg.TimeoutChargeRate {
@@ -136,38 +151,33 @@ func (c *Channel) process(ctx context.Context, key string, amount int64) (channe
 	case r < c.cfg.TimeoutRate+errRate:
 		return channel.ChargeResult{Outcome: channel.ChannelError, Reason: "provider error"}, nil
 	case r < c.cfg.TimeoutRate+errRate+c.cfg.DeclineRate:
-		c.mu.Lock()
-		c.declined[key] = true
-		c.mu.Unlock()
-		return channel.ChargeResult{Outcome: channel.Declined, Reason: "insufficient funds"}, nil
+		e, err := c.ledger.Record(ctx, Entry{
+			ChannelID: c.cfg.ID, Key: key, Amount: amount, Status: Rejected, At: c.clock.Now(),
+		})
+		return chargeResult(e.Status), err
 	}
 
 	e, err := c.charge(ctx, key, amount)
-	if err != nil {
-		return channel.ChargeResult{}, err
-	}
-	if e.Status == Cancelled {
-		return channel.ChargeResult{Outcome: channel.Declined, Reason: "cancelled"}, nil
-	}
-	return channel.ChargeResult{Outcome: channel.Approved}, nil
+	return chargeResult(e.Status), err
 }
 
-// repeat отвечает на повтор по уже обработанному ключу, не списывая заново.
+func chargeResult(status EntryStatus) channel.ChargeResult {
+	switch status {
+	case Charged:
+		return channel.ChargeResult{Outcome: channel.Approved}
+	case Rejected:
+		return channel.ChargeResult{Outcome: channel.Declined, Reason: "insufficient funds"}
+	case Cancelled, Voided:
+		return channel.ChargeResult{Outcome: channel.Declined, Reason: "cancelled"}
+	default:
+		return channel.ChargeResult{}
+	}
+}
+
+// repeat answers from the same ledger after a retry or process restart.
 func (c *Channel) repeat(ctx context.Context, key string) (channel.ChargeResult, bool, error) {
-	c.mu.Lock()
-	declined := c.declined[key]
-	c.mu.Unlock()
-	if declined {
-		return channel.ChargeResult{Outcome: channel.Declined, Reason: "insufficient funds"}, true, nil
-	}
 	e, ok, err := c.ledger.Get(ctx, c.cfg.ID, key)
-	if err != nil || !ok {
-		return channel.ChargeResult{}, false, err
-	}
-	if e.Status == Cancelled {
-		return channel.ChargeResult{Outcome: channel.Declined, Reason: "cancelled"}, true, nil
-	}
-	return channel.ChargeResult{Outcome: channel.Approved}, true, nil
+	return chargeResult(e.Status), ok, err
 }
 
 func (c *Channel) charge(ctx context.Context, key string, amount int64) (Entry, error) {
@@ -175,23 +185,39 @@ func (c *Channel) charge(ctx context.Context, key string, amount int64) (Entry, 
 }
 
 func (c *Channel) Status(ctx context.Context, key string) (channel.StatusResult, error) {
-	c.mu.Lock()
-	declined := c.declined[key]
-	c.mu.Unlock()
-	if declined {
-		return channel.StatusResult{Outcome: channel.StatusDeclined}, nil
-	}
 	e, ok, err := c.ledger.Get(ctx, c.cfg.ID, key)
 	if err != nil {
 		return channel.StatusResult{}, err
 	}
-	switch {
-	case !ok:
+	if !ok {
 		return channel.StatusResult{Outcome: channel.StatusNotFound}, nil
-	case e.Status == Cancelled:
-		return channel.StatusResult{Outcome: channel.StatusDeclined}, nil
 	}
-	return channel.StatusResult{Outcome: channel.StatusApproved}, nil
+	return channel.StatusResult{Outcome: statusOutcome(e.Status)}, nil
+}
+
+func statusOutcome(status EntryStatus) channel.StatusOutcome {
+	switch status {
+	case Charged:
+		return channel.StatusApproved
+	case Rejected, Cancelled:
+		return channel.StatusDeclined
+	case Voided:
+		return channel.StatusCancelled
+	default:
+		return channel.StatusNotFound
+	}
+}
+
+// CancelPending atomically closes an unused key. If a simultaneous charge or
+// decline already won, its recorded outcome is returned without changing it.
+func (c *Channel) CancelPending(ctx context.Context, key string) (channel.StatusResult, error) {
+	e, err := c.ledger.Record(ctx, Entry{
+		ChannelID: c.cfg.ID, Key: key, Status: Voided, At: c.clock.Now(),
+	})
+	if err != nil {
+		return channel.StatusResult{}, err
+	}
+	return channel.StatusResult{Outcome: statusOutcome(e.Status)}, nil
 }
 
 func (c *Channel) Cancel(ctx context.Context, key string) (channel.CancelResult, error) {
@@ -216,13 +242,14 @@ func (c *Channel) Summary(ctx context.Context) (Summary, error) {
 	}
 	var s Summary
 	for _, e := range entries {
-		if e.Status == Cancelled {
+		switch e.Status {
+		case Cancelled, Voided:
 			s.Cancelled++
-			continue
+		case Charged:
+			s.Charges++
+			s.Amount += e.Amount
+			s.Fees += c.cfg.Tariff.Fee(e.Amount)
 		}
-		s.Charges++
-		s.Amount += e.Amount
-		s.Fees += c.cfg.Tariff.Fee(e.Amount)
 	}
 	return s, nil
 }

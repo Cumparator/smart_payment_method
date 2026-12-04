@@ -16,9 +16,10 @@ const (
 type StatusOutcome string
 
 const (
-	StatusApproved StatusOutcome = "APPROVED"
-	StatusDeclined StatusOutcome = "DECLINED"
-	StatusNotFound StatusOutcome = "NOT_FOUND"
+	StatusApproved  StatusOutcome = "APPROVED"
+	StatusDeclined  StatusOutcome = "DECLINED"
+	StatusNotFound  StatusOutcome = "NOT_FOUND"
+	StatusCancelled StatusOutcome = "CANCELLED" // ключ закрыт до списания
 )
 
 type ChargeResult struct {

@@ -25,3 +25,7 @@ func (e ExpectedCost) Score(amount int64, candidates []Candidate) []Scored {
 	}
 	return out
 }
+
+func DefaultExpectedCost() ExpectedCost {
+	return ExpectedCost{FailurePenalty: 5_000, SecondCost: 50, LoadThreshold: 0.7, LoadPenalty: 1_000}
+}

@@ -39,11 +39,13 @@ type OutageSpec struct {
 
 // ChannelSpec — описание канала в сценарии. Суммы — в копейках.
 type ChannelSpec struct {
-	ID      string  `json:"id"`
-	Fixed   int64   `json:"fixed"`
-	Percent float64 `json:"percent"`
-	Latency Dur     `json:"latency"`
-	Jitter  Dur     `json:"jitter"`
+	ID          string  `json:"id"`
+	Fixed       int64   `json:"fixed"`
+	Percent     float64 `json:"percent"`
+	Latency     Dur     `json:"latency"`
+	Jitter      Dur     `json:"jitter"`
+	Schedule    string  `json:"schedule,omitempty"`
+	MaxInflight int     `json:"max_inflight,omitempty"`
 
 	DeclineRate       float64 `json:"decline_rate"`
 	ErrorRate         float64 `json:"error_rate"`
@@ -59,8 +61,8 @@ func (c ChannelSpec) Tariff() channel.Tariff {
 	return channel.Tariff{Fixed: c.Fixed, Percent: c.Percent}
 }
 
-// SimConfig строит настройки имитатора. seed — seed прогона: при одном seed
-// все стратегии получают от канала одинаковые ответы на одинаковые ключи попыток.
+// SimConfig builds the simulator configuration. Paired strategies share
+// seeded draws; the conditions at the time of each attempt determine the outcome.
 func (c ChannelSpec) SimConfig(seed int64, start time.Time) simulator.Config {
 	cfg := simulator.Config{
 		ID:                c.ID,
@@ -74,40 +76,35 @@ func (c ChannelSpec) SimConfig(seed int64, start time.Time) simulator.Config {
 		Jitter:            time.Duration(c.Jitter),
 		Start:             start,
 	}
-	cfg.Drift = c.driftPoints()
+	for _, p := range c.Drift {
+		cfg.Drift = append(cfg.Drift, simulator.DriftPoint{At: time.Duration(p.At), ErrorRate: p.ErrorRate})
+	}
+	if len(c.Outages) > 0 {
+		cfg.OutageAt = func(now time.Time) bool {
+			offset := Dur(now.Sub(start))
+			for _, window := range c.Outages {
+				if offset < window.From {
+					return false
+				}
+				if offset < window.To {
+					return true
+				}
+			}
+			return false
+		}
+	}
 	return cfg
 }
 
-// driftPoints переводит Drift и Outages в точки дрейфа имитатора. Авария —
-// это скачок доли технических ошибок до максимума: любая попытка, кроме
-// бизнес-отказов и таймаутов, получает CHANNEL_ERROR. Вычитание 1e-9 нужно,
-// чтобы из-за округления сумма долей не превысила 1.
-func (c ChannelSpec) driftPoints() []simulator.DriftPoint {
-	var pts []simulator.DriftPoint
-	for _, p := range c.Drift {
-		pts = append(pts, simulator.DriftPoint{At: time.Duration(p.At), ErrorRate: p.ErrorRate})
-	}
-	if len(c.Outages) == 0 {
-		return pts
-	}
-	down := 1 - c.DeclineRate - c.TimeoutRate - 1e-9
-	pts = []simulator.DriftPoint{{At: 0, ErrorRate: c.ErrorRate}}
-	for _, o := range c.Outages {
-		from, to := time.Duration(o.From), time.Duration(o.To)
-		pts = append(pts,
-			simulator.DriftPoint{At: from, ErrorRate: c.ErrorRate},
-			simulator.DriftPoint{At: from, ErrorRate: down},
-			simulator.DriftPoint{At: to, ErrorRate: down},
-			simulator.DriftPoint{At: to, ErrorRate: c.ErrorRate},
-		)
-	}
-	return pts
-}
-
 // Validate проверяет описание канала. Окна аварий должны идти по порядку и не
-// пересекаться. Аварии и Drift в одном канале не сочетаются: авария записывается
-// в имитатор теми же точками дрейфа.
+// пересекаться. Дрейф и аварии задаются отдельно для каждого канала.
 func (c ChannelSpec) Validate() error {
+	if c.ID == "" || c.MaxInflight < 0 {
+		return fmt.Errorf("канал %q: нужен ID и неотрицательный лимит запросов", c.ID)
+	}
+	if _, err := channel.WithinSchedule(c.Schedule, time.Time{}); err != nil {
+		return fmt.Errorf("канал %s: %w", c.ID, err)
+	}
 	if len(c.Outages) > 0 && len(c.Drift) > 0 {
 		return fmt.Errorf("канал %s: аварии и дрейф в одном канале не поддерживаются", c.ID)
 	}

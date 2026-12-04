@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/Cumparator/smart_payment_method/internal/payment"
@@ -144,4 +145,91 @@ func (d *DB) RequeueStaleClaims(ctx context.Context, staleBefore, nextRunAt time
 		return 0, err
 	}
 	return requeued, nil
+}
+
+type ReconciliationClaim struct {
+	Payment payment.Payment
+	Attempt payment.Attempt
+}
+
+// ClaimReconciliation reserves one due payment until the current check can
+// finish. A crashed checker leaves a claim that becomes due again.
+func (d *DB) ClaimReconciliation(ctx context.Context, now time.Time, lease time.Duration) (ReconciliationClaim, bool, error) {
+	var claim ReconciliationClaim
+	found := false
+	err := d.Tx(ctx, func(tx pgx.Tx) error {
+		var row PaymentRow
+		err := tx.QueryRow(ctx, `
+            WITH candidate AS (
+                SELECT id FROM payments
+                WHERE state = 'RECONCILING' AND next_run_at <= $1
+                ORDER BY next_run_at, id
+                LIMIT 1 FOR UPDATE SKIP LOCKED
+            )
+            UPDATE payments p
+            SET next_run_at = clock_timestamp() + $2::bigint * interval '1 microsecond',
+                updated_at = GREATEST(clock_timestamp(), p.updated_at + interval '1 microsecond')
+            FROM candidate c WHERE p.id = c.id
+            RETURNING p.id, p.idempotency_key, p.amount, p.currency, p.state, p.attempts_count,
+                      p.next_run_at, p.created_at, p.updated_at`, now, lease.Microseconds()).Scan(
+			&row.ID, &row.IdempotencyKey, &row.Amount, &row.Currency, &row.State, &row.AttemptsCount,
+			&row.NextRunAt, &row.CreatedAt, &row.UpdatedAt)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+
+		attempt, err := scanAttempt(tx.QueryRow(ctx, "SELECT "+attemptColumns+`
+            FROM attempts WHERE payment_id = $1 AND state IN ('STARTED', 'UNKNOWN')`, row.ID))
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		claim = ReconciliationClaim{Payment: toPayment(row), Attempt: attempt}
+		found = true
+		return nil
+	})
+	return claim, found && err == nil, err
+}
+
+// FinishReconciliation commits the attempt result, payment and event together.
+// An expired and replaced claim cannot change the payment or its attempt.
+func (d *DB) FinishReconciliation(ctx context.Context, claim ReconciliationClaim, attemptTo payment.AttemptState, paymentTo payment.State, nextRunAt time.Time, reason string) (bool, error) {
+	if err := payment.ValidateTransition(payment.Reconciling, paymentTo); err != nil {
+		return false, err
+	}
+	if attemptTo != "" {
+		if err := payment.ValidateAttemptTransition(claim.Attempt.State, attemptTo); err != nil {
+			return false, err
+		}
+	}
+	changed := false
+	err := d.Tx(ctx, func(tx pgx.Tx) error {
+		if attemptTo != "" {
+			tag, err := tx.Exec(ctx, `
+                UPDATE attempts SET state = $1, finished_at = clock_timestamp()
+                WHERE payment_id = $2 AND attempt_no = $3 AND state = $4`,
+				attemptTo, claim.Payment.ID, claim.Attempt.AttemptNo, claim.Attempt.State)
+			if err != nil {
+				return err
+			}
+			if tag.RowsAffected() == 0 {
+				return ErrStateChanged
+			}
+		}
+		updatedAt, err := moveStateChecked(ctx, tx, claim.Payment.ID, payment.Reconciling, paymentTo, nextRunAt, reason, claim.Payment.UpdatedAt)
+		if err != nil {
+			return err
+		}
+		if updatedAt.IsZero() {
+			return ErrStateChanged
+		}
+		changed = true
+		return nil
+	})
+	if errors.Is(err, ErrStateChanged) {
+		return false, nil
+	}
+	return changed && err == nil, err
 }

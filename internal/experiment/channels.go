@@ -26,10 +26,12 @@ func DefaultChannels() []ChannelSpec {
 			DeclineRate: rest, ErrorRate: errRate, TimeoutRate: rest, TimeoutChargeRate: 0.5,
 		}
 	}
-	return []ChannelSpec{
+	channels := []ChannelSpec{
 		mk(ChCheapSlow, 3, 0.002, 1200*time.Millisecond, 0.86, 0.06),
 		mk(ChFastExpensive, 12, 0.010, 250*time.Millisecond, 0.97, 0.01),
 		mk(ChBalanced, 6, 0.005, 500*time.Millisecond, 0.92, 0.03),
 		mk(ChNightOnly, 4, 0.003, 700*time.Millisecond, 0.78, 0.12),
 	}
+	channels[3].Schedule = "22:00-06:00"
+	return channels
 }

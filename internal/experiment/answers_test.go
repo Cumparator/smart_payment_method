@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/Cumparator/smart_payment_method/internal/channel"
+	"github.com/Cumparator/smart_payment_method/internal/simulator"
 	"github.com/Cumparator/smart_payment_method/internal/strategy"
 )
 
@@ -80,5 +81,17 @@ func TestSameRunHasFullAgreement(t *testing.T) {
 	}
 	if got := CompareAnswers(r, r); got.Common != attempts || got.Different != 0 {
 		t.Fatalf("%+v при %d попытках", got, attempts)
+	}
+}
+
+func TestCompareAnswersSeparatesChangedConditions(t *testing.T) {
+	a := Result{Payments: []PaymentResult{attemptsOf("p1", AttemptResult{
+		No: 1, ChannelID: "A", Outcome: channel.Approved,
+	})}}
+	b := Result{Payments: []PaymentResult{attemptsOf("p1", AttemptResult{
+		No: 1, ChannelID: "A", Outcome: channel.ChannelError, Conditions: simulator.Conditions{Outage: true, ErrorRate: 1},
+	})}}
+	if got := CompareAnswers(a, b); got != (Agreement{DifferentConditions: 1}) {
+		t.Fatalf("agreement: %+v", got)
 	}
 }

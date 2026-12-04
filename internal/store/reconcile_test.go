@@ -152,3 +152,43 @@ func TestJanitorSkipsLockedPaymentAndProcessesOtherAttempts(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestExpiredReconciliationClaimCannotFinishNewClaim(t *testing.T) {
+	ctx := context.Background()
+	db := testDB(t)
+	id := newPayment(t, db)
+	attempt, err := db.StartAttempt(ctx, id, "ch_balanced")
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Date(1899, 1, 1, 0, 0, 0, 0, time.UTC)
+	claimable, err := db.CompleteAttempt(ctx, Completion{
+		PaymentID: id, AttemptNo: attempt.AttemptNo,
+		AttemptTo: payment.AttemptUnknown, PaymentTo: payment.Reconciling,
+		NextRunAt: at,
+	})
+	if err != nil || !claimable {
+		t.Fatalf("move to reconciliation: %v, %v", claimable, err)
+	}
+
+	old, found, err := db.ClaimReconciliation(ctx, at, time.Minute)
+	if err != nil || !found || old.Payment.ID != id {
+		t.Fatalf("initial claim: %v, %v, %v", old.Payment.ID, found, err)
+	}
+	if _, err := db.Pool.Exec(ctx, "UPDATE payments SET next_run_at = $1 WHERE id = $2", at, id); err != nil {
+		t.Fatal(err)
+	}
+	current, found, err := db.ClaimReconciliation(ctx, at, time.Minute)
+	if err != nil || !found || current.Payment.ID != id {
+		t.Fatalf("replacement claim: %v, %v, %v", current.Payment.ID, found, err)
+	}
+
+	done, err := db.FinishReconciliation(ctx, old, payment.AttemptDeclined, payment.Failed, time.Time{}, "expired claim")
+	if err != nil || done {
+		t.Fatalf("expired claim finish = %v, %v", done, err)
+	}
+	done, err = db.FinishReconciliation(ctx, current, payment.AttemptApproved, payment.Succeeded, time.Time{}, "current claim")
+	if err != nil || !done {
+		t.Fatalf("current claim finish = %v, %v", done, err)
+	}
+}

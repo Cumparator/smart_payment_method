@@ -92,7 +92,7 @@ func TestSimConfigOutage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("имитатор не принял конфиг: %v", err)
 	}
-	down := 1 - spec.DeclineRate - spec.TimeoutRate
+	down := 1.0
 	for _, c := range []struct {
 		at   time.Duration
 		want float64

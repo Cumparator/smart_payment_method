@@ -11,6 +11,8 @@ type EntryStatus string
 const (
 	Charged   EntryStatus = "CHARGED"
 	Cancelled EntryStatus = "CANCELLED"
+	Rejected  EntryStatus = "DECLINED"
+	Voided    EntryStatus = "VOIDED"
 )
 
 // Entry — запись книги списаний канала. Ключ — payment_id:attempt_no.
@@ -26,6 +28,8 @@ type Entry struct {
 // с тем же ключом не спишет деньги дважды.
 type Ledger interface {
 	Get(ctx context.Context, channelID, key string) (Entry, bool, error)
+	// Record stores a terminal provider decision if the key has no decision yet.
+	Record(ctx context.Context, e Entry) (Entry, error)
 	// Charge добавляет запись, если её ещё нет, и возвращает актуальную.
 	Charge(ctx context.Context, e Entry) (Entry, error)
 	// Cancel переводит запись в CANCELLED; если записи нет — создаёт
@@ -54,14 +58,18 @@ func (l *MemLedger) Get(_ context.Context, channelID, key string) (Entry, bool, 
 	return e, ok, nil
 }
 
-func (l *MemLedger) Charge(_ context.Context, e Entry) (Entry, error) {
+func (l *MemLedger) Charge(ctx context.Context, e Entry) (Entry, error) {
+	e.Status = Charged
+	return l.Record(ctx, e)
+}
+
+func (l *MemLedger) Record(_ context.Context, e Entry) (Entry, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	k := ledgerKey{e.ChannelID, e.Key}
 	if old, ok := l.entries[k]; ok {
 		return old, nil
 	}
-	e.Status = Charged
 	l.entries[k] = e
 	l.order = append(l.order, k)
 	return e, nil

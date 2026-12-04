@@ -40,12 +40,17 @@ func (l *Ledger) Get(ctx context.Context, channelID, key string) (simulator.Entr
 
 // Charge inserts CHARGED entry; returns existing if key already used.
 func (l *Ledger) Charge(ctx context.Context, e simulator.Entry) (simulator.Entry, error) {
+	e.Status = simulator.Charged
+	return l.Record(ctx, e)
+}
+
+func (l *Ledger) Record(ctx context.Context, e simulator.Entry) (simulator.Entry, error) {
 	got, err := scanEntry(l.db.Pool.QueryRow(ctx, `
 		INSERT INTO channel_ledger (channel_id, channel_key, amount, status, at)
 		VALUES ($1,$2,$3,$4,$5)
 		ON CONFLICT (channel_id, channel_key) DO NOTHING
 		RETURNING `+ledgerCols,
-		e.ChannelID, e.Key, e.Amount, string(simulator.Charged), e.At))
+		e.ChannelID, e.Key, e.Amount, string(e.Status), e.At))
 	if err == pgx.ErrNoRows {
 		got, _, err = l.Get(ctx, e.ChannelID, e.Key)
 	}

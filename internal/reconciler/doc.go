@@ -1,3 +1,3 @@
-// Package reconciler передаёт зависшие попытки в RECONCILING для сверки
-// исхода с каналом вместо небезопасного повтора.
+// Package reconciler восстанавливает зависшие попытки и выясняет исход
+// платежей в RECONCILING у исходного канала.
 package reconciler
