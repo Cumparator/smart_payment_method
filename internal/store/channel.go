@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"time"
 )
 
 // ChannelRecord is the persisted configuration of a payment channel.
@@ -39,4 +40,27 @@ func (d *DB) ListChannels(ctx context.Context) ([]ChannelRecord, error) {
 		return nil, fmt.Errorf("iterate channels: %w", err)
 	}
 	return channels, nil
+}
+
+// ChannelEvent is a channel state change stored in channel_events.
+type ChannelEvent struct {
+	ChannelID string
+	From, To  string
+	Reason    string
+	At        time.Time
+}
+
+// RecordChannelEvent appends a channel state change to channel_events.
+func (d *DB) RecordChannelEvent(ctx context.Context, e ChannelEvent) error {
+	details, err := json.Marshal(map[string]string{"reason": e.Reason})
+	if err != nil {
+		return fmt.Errorf("channel event details: %w", err)
+	}
+	if _, err := d.Pool.Exec(ctx, `
+		INSERT INTO channel_events (channel_id, from_state, to_state, details, at)
+		VALUES ($1, $2, $3, $4, $5)`,
+		e.ChannelID, e.From, e.To, details, e.At); err != nil {
+		return fmt.Errorf("record channel event: %w", err)
+	}
+	return nil
 }

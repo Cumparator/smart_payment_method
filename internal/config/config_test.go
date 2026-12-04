@@ -24,6 +24,8 @@ func TestLoadRejectsInvalidReconcilerSettings(t *testing.T) {
 		"SPM_RECONCILER_POLL_INTERVAL": "0s",
 		"SPM_STALE_ATTEMPT_AGE":        "later",
 		"SPM_RECONCILER_BATCH_SIZE":    "-1",
+		"SPM_WORKERS":                  "0",
+		"SPM_STRATEGY":                 "random",
 	} {
 		t.Run(key, func(t *testing.T) {
 			t.Setenv(key, value)
@@ -31,5 +33,18 @@ func TestLoadRejectsInvalidReconcilerSettings(t *testing.T) {
 				t.Fatalf("Load() succeeded for %s=%q", key, value)
 			}
 		})
+	}
+}
+
+func TestLoadWorkerDefaults(t *testing.T) {
+	t.Setenv("SPM_WORKERS", "")
+	t.Setenv("SPM_STRATEGY", "")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Workers != 4 || cfg.Strategy != "expected_cost" {
+		t.Fatalf("worker defaults = %d/%s, want 4/expected_cost", cfg.Workers, cfg.Strategy)
 	}
 }

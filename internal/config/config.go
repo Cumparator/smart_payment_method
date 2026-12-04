@@ -20,6 +20,7 @@ type Config struct {
 	ChargeTimeout       time.Duration
 	PersistTimeout      time.Duration
 	ReconcileDelay      time.Duration
+	Strategy            string
 }
 
 // Load читает конфигурацию из переменных окружения.
@@ -37,7 +38,7 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 
-	workers, err := intEnv("SPM_WORKERS", 1)
+	workers, err := intEnv("SPM_WORKERS", 4)
 	if err != nil {
 		return Config{}, err
 	}
@@ -66,12 +67,16 @@ func Load() (Config, error) {
 		ChargeTimeout:       chargeTimeout,
 		PersistTimeout:      persistTimeout,
 		ReconcileDelay:      reconcileDelay,
+		Strategy:            getenv("SPM_STRATEGY", "expected_cost"),
 	}
 	if c.Addr == "" {
 		return c, fmt.Errorf("SPM_ADDR не может быть пустым")
 	}
 	if c.Database == "" {
 		return c, fmt.Errorf("SPM_DATABASE_URL не может быть пустым")
+	}
+	if c.Strategy != "cheapest" && c.Strategy != "expected_cost" {
+		return c, fmt.Errorf("SPM_STRATEGY должен быть cheapest или expected_cost")
 	}
 	return c, nil
 }

@@ -1,13 +1,16 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"math"
 	"time"
 
 	"github.com/Cumparator/smart_payment_method/internal/channel"
 	"github.com/Cumparator/smart_payment_method/internal/clock"
+	"github.com/Cumparator/smart_payment_method/internal/experiment"
 	"github.com/Cumparator/smart_payment_method/internal/health"
 	"github.com/Cumparator/smart_payment_method/internal/reconciler"
 	"github.com/Cumparator/smart_payment_method/internal/simulator"
@@ -22,6 +25,7 @@ type channelSettings struct {
 	TimeoutRate       *float64       `json:"timeout_rate"`
 	TimeoutChargeRate *float64       `json:"timeout_charge_rate"`
 	MaxInflight       *int           `json:"max_inflight"`
+	RPSLimit          int            `json:"rps_limit"`
 }
 
 func runtimeChannels(rows []store.ChannelRecord, ledger simulator.Ledger, clk clock.Clock, registry *health.Registry) ([]channel.PaymentChannel, []reconciler.Channel, error) {
@@ -34,35 +38,41 @@ func runtimeChannels(rows []store.ChannelRecord, ledger simulator.Ledger, clk cl
 				return nil, nil, fmt.Errorf("channel %s config: %w", row.ID, err)
 			}
 		}
-		cfg := simulator.Config{ID: row.ID, Tariff: settings.Tariff, Seed: 1, ErrorRate: settings.ErrorRate,
-			Latency: time.Duration(row.AvgLatencyMS) * time.Millisecond, TimeoutChargeRate: 0.5}
-		cfg.Jitter = cfg.Latency * 3 / 10
+		latency := time.Duration(row.AvgLatencyMS) * time.Millisecond
+		spec := experiment.ChannelSpec{
+			ID: row.ID, Fixed: settings.Tariff.Fixed, Percent: settings.Tariff.Percent,
+			Latency: experiment.Dur(latency), Jitter: experiment.Dur(latency * 3 / 10),
+			ErrorRate: settings.ErrorRate, TimeoutChargeRate: 0.5,
+		}
 		if settings.SuccessRate != nil {
 			if *settings.SuccessRate < 0 || *settings.SuccessRate+settings.ErrorRate > 1+1e-9 {
 				return nil, nil, fmt.Errorf("channel %s: invalid success_rate", row.ID)
 			}
-			rest := math.Round((1-*settings.SuccessRate-settings.ErrorRate)/2*1e9) / 1e9
-			cfg.DeclineRate, cfg.TimeoutRate = rest, rest
+			spec = experiment.SpecFromRates(row.ID, settings.Tariff.Fixed, settings.Tariff.Percent, latency, *settings.SuccessRate, settings.ErrorRate)
 		}
 		if settings.DeclineRate != nil {
-			cfg.DeclineRate = *settings.DeclineRate
+			spec.DeclineRate = *settings.DeclineRate
 		}
 		if settings.TimeoutRate != nil {
-			cfg.TimeoutRate = *settings.TimeoutRate
+			spec.TimeoutRate = *settings.TimeoutRate
 		}
 		if settings.TimeoutChargeRate != nil {
-			cfg.TimeoutChargeRate = *settings.TimeoutChargeRate
+			spec.TimeoutChargeRate = *settings.TimeoutChargeRate
 		}
+		ch, err := simulator.New(spec.SimConfig(1, clk.Now()), ledger, clk)
+		if err != nil {
+			return nil, nil, err
+		}
+
 		maxInflight := simulator.DefaultMaxInflight
-		if settings.MaxInflight != nil {
+		switch {
+		case settings.MaxInflight != nil:
 			maxInflight = *settings.MaxInflight
+		case settings.RPSLimit > 0:
+			maxInflight = inflightFromRPS(settings.RPSLimit, ch.Latency())
 		}
 		if maxInflight < 0 {
 			return nil, nil, fmt.Errorf("channel %s: negative max_inflight", row.ID)
-		}
-		ch, err := simulator.New(cfg, ledger, clk)
-		if err != nil {
-			return nil, nil, err
 		}
 
 		registry.Register(row.ID, ch.Latency(), maxInflight)
@@ -70,4 +80,55 @@ func runtimeChannels(rows []store.ChannelRecord, ledger simulator.Ledger, clk cl
 		checking = append(checking, ch)
 	}
 	return charging, checking, nil
+}
+
+// inflightFromRPS переводит лимит запросов в секунду (rps_limit) в лимит
+// одновременных запросов по закону Литтла: в полёте в среднем rps × время ответа.
+func inflightFromRPS(rps int, latency time.Duration) int {
+	return max(1, int(math.Ceil(float64(rps)*latency.Seconds())))
+}
+
+// eventLog пишет смены состояния предохранителей в channel_events в фоне:
+// колбэк вызывается на пути обработки платежа, и запись в БД не должна его тормозить.
+type eventLog struct {
+	db   *store.DB
+	log  *slog.Logger
+	ch   chan health.Transition
+	done chan struct{}
+}
+
+func newEventLog(db *store.DB, log *slog.Logger) *eventLog {
+	return &eventLog{db: db, log: log, ch: make(chan health.Transition, 256), done: make(chan struct{})}
+}
+
+// Add ставит смену состояния в очередь на запись; если очередь полна, событие
+// теряется с предупреждением в логе.
+func (l *eventLog) Add(t health.Transition) {
+	l.log.Info("channel state", "channel", t.ChannelID, "from", t.From, "to", t.To, "reason", t.Reason)
+	select {
+	case l.ch <- t:
+	default:
+		l.log.Warn("channel event dropped", "channel", t.ChannelID, "to", t.To)
+	}
+}
+
+// Run пишет события до вызова Close, затем дописывает оставшиеся в очереди.
+func (l *eventLog) Run() {
+	defer close(l.done)
+	for t := range l.ch {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := l.db.RecordChannelEvent(ctx, store.ChannelEvent{
+			ChannelID: t.ChannelID, From: string(t.From), To: string(t.To), Reason: t.Reason, At: t.At,
+		})
+		cancel()
+		if err != nil {
+			l.log.Error("channel event", "channel", t.ChannelID, "err", err)
+		}
+	}
+}
+
+// Close вызывать после остановки воркеров: Add после Close паникует.
+func (l *eventLog) Close() {
+	close(l.ch)
+	<-l.done
 }

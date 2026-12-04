@@ -56,8 +56,15 @@ func run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	// Очередь событий закрывается после остановки воркеров (defer ниже выполнится
+	// раньше): доводя взятые платежи, они ещё могут сменить предохранитель.
+	events := newEventLog(db, log)
+	go events.Run()
+	defer events.Close()
+
 	clk := clock.Real{}
-	registry := health.New(health.DefaultWindow, health.WithBreaker(health.BreakerConfig{}), health.WithClock(clk))
+	registry := health.New(health.DefaultWindow, health.WithBreaker(health.BreakerConfig{}), health.WithClock(clk),
+		health.OnStateChange(events.Add))
 	charging, checking, err := runtimeChannels(records, store.NewLedger(db), clk, registry)
 	if err != nil {
 		return err
@@ -74,7 +81,11 @@ func run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 		PollInterval: cfg.ReconcilerInterval, StaleAfter: cfg.StaleAttemptAfter, BatchSize: cfg.ReconcilerBatchSize,
 	}, log)
 	checker := reconciler.New(db, checking, clk, cfg.ReconcilerInterval, cfg.ReconcilerBatchSize, log)
-	routing := router.NewRepository(db, clk, strategy.DefaultExpectedCost()).WithHealth(registry)
+	var strat strategy.Strategy = strategy.DefaultExpectedCost()
+	if cfg.Strategy == "cheapest" {
+		strat = strategy.Cheapest{}
+	}
+	routing := router.NewRepository(db, clk, strat).WithHealth(registry)
 	payments := worker.New(db, routing, charging, clk, worker.Config{
 		Workers: cfg.Workers, ChargeTimeout: cfg.ChargeTimeout, PersistTimeout: cfg.PersistTimeout, ReconcileDelay: cfg.ReconcileDelay,
 	}, log).WithHealth(registry, health.NewRetryBudget(0, 0, 0))
@@ -93,6 +104,7 @@ func run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 
 	server := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 15 * time.Second}
 	serving := make(chan error, 1)
+	log.Info("workers started", "workers", cfg.Workers, "strategy", strat.Name(), "channels", len(charging))
 	log.Info("listening", "addr", listener.Addr())
 	go func() { serving <- server.Serve(listener) }()
 	select {
