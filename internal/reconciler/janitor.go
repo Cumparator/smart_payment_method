@@ -75,7 +75,7 @@ func (j *Janitor) Run(ctx context.Context) {
 
 // ScanOnce exposes one bounded scan for deterministic tests and manual use.
 func (j *Janitor) ScanOnce(ctx context.Context) (int, error) {
-	ctx, cancel := context.WithTimeout(ctx, min(j.cfg.PollInterval, 5*time.Second))
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	now := j.clock.Now()
 	cutoff := now.Add(-j.cfg.StaleAfter)

@@ -204,7 +204,7 @@ func TestMoveStaleAttemptsToReconciliation(t *testing.T) {
 	}
 
 	now := time.Now().UTC().Truncate(time.Microsecond)
-	cutoff := now.Add(-time.Minute)
+	cutoff := time.Date(1999, 1, 1, 0, 0, 0, 0, time.UTC)
 	if _, err := db.Pool.Exec(ctx, `UPDATE attempts SET started_at = $1 WHERE payment_id = $2 AND attempt_no = $3`, cutoff.Add(-time.Second), staleID, stale.AttemptNo); err != nil {
 		t.Fatal(err)
 	}

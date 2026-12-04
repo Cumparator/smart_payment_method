@@ -9,20 +9,31 @@ import (
 	"github.com/Cumparator/smart_payment_method/internal/payment"
 )
 
-var oldQueueTime = time.Date(1900, 1, 1, 0, 0, 0, 0, time.UTC)
+func earliestQueueTime(t *testing.T, db *DB) time.Time {
+	t.Helper()
+	var at time.Time
+	err := db.Pool.QueryRow(context.Background(), `
+        SELECT LEAST(MIN(next_run_at), clock_timestamp()) - interval '1 second'
+        FROM payments WHERE state = 'RECEIVED'`).Scan(&at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return at
+}
 
 func claimTestPayment(t *testing.T, db *DB) payment.Payment {
 	t.Helper()
 	ctx := context.Background()
 	id := newUUID(t)
+	queueAt := earliestQueueTime(t, db)
 	_, _, err := db.CreatePayment(ctx, payment.Payment{
 		ID: id, IdempotencyKey: "claim-" + id, Amount: 100, Currency: "RUB",
-		State: payment.Received, NextRunAt: oldQueueTime,
+		State: payment.Received, NextRunAt: queueAt,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, ok, err := db.ClaimPaymentFor(ctx, time.Now(), time.Hour)
+	p, ok, err := db.ClaimPaymentFor(ctx, queueAt, time.Hour)
 	if err != nil || !ok || p.ID != id {
 		t.Fatalf("ClaimPaymentFor = %s, %v, %v; want %s", p.ID, ok, err, id)
 	}
@@ -36,7 +47,10 @@ func TestJanitorLeavesActiveAttemptForWorker(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cutoff := a.StartedAt.Add(time.Millisecond)
+	cutoff := time.Date(1997, 1, 1, 0, 0, 0, 0, time.UTC)
+	if _, err := db.Pool.Exec(ctx, "UPDATE attempts SET started_at = $1 WHERE payment_id = $2", cutoff, p.ID); err != nil {
+		t.Fatal(err)
+	}
 
 	if _, err := db.MoveStaleAttemptsToReconciliation(ctx, cutoff, time.Now(), 100); err != nil {
 		t.Fatal(err)
@@ -53,7 +67,11 @@ func TestJanitorLeavesActiveAttemptForWorker(t *testing.T) {
 func TestJanitorRecoversUnstartedClaimAndFencesOldWorker(t *testing.T) {
 	db, ctx := testDB(t), context.Background()
 	p := claimTestPayment(t, db)
-	cutoff := p.UpdatedAt.Add(time.Millisecond)
+	cutoff := time.Date(1997, 1, 1, 0, 0, 0, 0, time.UTC)
+	if _, err := db.Pool.Exec(ctx, "UPDATE payments SET updated_at = $1 WHERE id = $2", cutoff, p.ID); err != nil {
+		t.Fatal(err)
+	}
+	p.UpdatedAt = cutoff
 	if _, err := db.RequeueStaleClaims(ctx, cutoff, time.Now(), 1000); err != nil {
 		t.Fatal(err)
 	}
@@ -62,7 +80,7 @@ func TestJanitorRecoversUnstartedClaimAndFencesOldWorker(t *testing.T) {
 		t.Fatalf("active claim = %+v, %v", current, err)
 	}
 
-	if _, err := db.Pool.Exec(ctx, "UPDATE payments SET next_run_at = $1 WHERE id = $2", oldQueueTime, p.ID); err != nil {
+	if _, err := db.Pool.Exec(ctx, "UPDATE payments SET next_run_at = $1 WHERE id = $2", earliestQueueTime(t, db), p.ID); err != nil {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC().Truncate(time.Microsecond)
@@ -75,10 +93,11 @@ func TestJanitorRecoversUnstartedClaimAndFencesOldWorker(t *testing.T) {
 	}
 
 	// Give this payment priority over unrelated fixtures in the shared test DB.
-	if _, err := db.Pool.Exec(ctx, "UPDATE payments SET next_run_at = $1 WHERE id = $2", oldQueueTime, p.ID); err != nil {
+	queueAt := earliestQueueTime(t, db)
+	if _, err := db.Pool.Exec(ctx, "UPDATE payments SET next_run_at = $1 WHERE id = $2", queueAt, p.ID); err != nil {
 		t.Fatal(err)
 	}
-	again, ok, err := db.ClaimPaymentFor(ctx, now, time.Hour)
+	again, ok, err := db.ClaimPaymentFor(ctx, queueAt, time.Hour)
 	if err != nil || !ok || again.ID != p.ID {
 		t.Fatalf("reclaim = %+v, %v, %v", again, ok, err)
 	}
