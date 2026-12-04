@@ -49,7 +49,7 @@ func (f *fakeStore) att(id string) []payment.Attempt {
 	return append([]payment.Attempt(nil), f.attempts[id]...)
 }
 
-func (f *fakeStore) ClaimPayment(_ context.Context, now time.Time) (payment.Payment, bool, error) {
+func (f *fakeStore) ClaimPaymentFor(_ context.Context, now time.Time, _ time.Duration) (payment.Payment, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	var best *payment.Payment
@@ -71,7 +71,8 @@ func (f *fakeStore) ListAttempts(_ context.Context, id string) ([]payment.Attemp
 	return append([]payment.Attempt(nil), f.attempts[id]...), nil
 }
 
-func (f *fakeStore) StartAttemptWithDecision(_ context.Context, id, channelID string, dec *store.RoutingDecision) (payment.Attempt, error) {
+func (f *fakeStore) StartClaimedAttempt(_ context.Context, claimed payment.Payment, channelID string, dec *store.RoutingDecision, _ time.Duration) (payment.Attempt, error) {
+	id := claimed.ID
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	p, ok := f.pays[id]
@@ -121,7 +122,8 @@ func (f *fakeStore) CompleteAttempt(_ context.Context, c store.Completion) (bool
 	return false, nil
 }
 
-func (f *fakeStore) TransitionStatusAt(_ context.Context, id string, from, to payment.State, next time.Time, reason string) (bool, error) {
+func (f *fakeStore) TransitionClaimedPayment(_ context.Context, claimed payment.Payment, to payment.State, next time.Time, reason string) (bool, error) {
+	id, from := claimed.ID, payment.Processing
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	p := f.pays[id]

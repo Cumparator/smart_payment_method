@@ -13,6 +13,7 @@ import (
 // StaleAttemptStore atomically moves abandoned attempts and payments into the
 // reconciler queue.
 type StaleAttemptStore interface {
+	RequeueStaleClaims(ctx context.Context, staleBefore, nextRunAt time.Time, limit int) (int, error)
 	MoveStaleAttemptsToReconciliation(ctx context.Context, staleBefore, nextRunAt time.Time, limit int) (int, error)
 }
 
@@ -74,22 +75,32 @@ func (j *Janitor) Run(ctx context.Context) {
 
 // ScanOnce exposes one bounded scan for deterministic tests and manual use.
 func (j *Janitor) ScanOnce(ctx context.Context) (int, error) {
+	ctx, cancel := context.WithTimeout(ctx, min(j.cfg.PollInterval, 5*time.Second))
+	defer cancel()
 	now := j.clock.Now()
-	moved, err := j.store.MoveStaleAttemptsToReconciliation(ctx, now.Add(-j.cfg.StaleAfter), now, j.cfg.BatchSize)
+	cutoff := now.Add(-j.cfg.StaleAfter)
+	moved, err := j.store.MoveStaleAttemptsToReconciliation(ctx, cutoff, now, j.cfg.BatchSize)
 	if err != nil {
 		return 0, fmt.Errorf("reconciler: find stale attempts: %w", err)
 	}
 	if moved > 0 {
 		j.log.Warn("зависшие попытки переданы на сверку", "count", moved)
 	}
-	return moved, nil
+	requeued, err := j.store.RequeueStaleClaims(ctx, cutoff, now, j.cfg.BatchSize)
+	if err != nil {
+		return moved, fmt.Errorf("reconciler: find stale claims: %w", err)
+	}
+	if requeued > 0 {
+		j.log.Warn("платежи без начатой попытки возвращены в очередь", "count", requeued)
+	}
+	return moved + requeued, nil
 }
 
 func (j *Janitor) scan(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
-	if _, err := j.ScanOnce(ctx); err != nil {
+	if _, err := j.ScanOnce(ctx); err != nil && ctx.Err() == nil {
 		j.log.Error("уборщик зависших попыток", "err", err)
 	}
 }

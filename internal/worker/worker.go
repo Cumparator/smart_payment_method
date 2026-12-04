@@ -18,11 +18,11 @@ import (
 
 // Store — то, что воркеру нужно от хранилища. Реализует *store.DB.
 type Store interface {
-	ClaimPayment(ctx context.Context, now time.Time) (payment.Payment, bool, error)
+	ClaimPaymentFor(ctx context.Context, now time.Time, protectedFor time.Duration) (payment.Payment, bool, error)
 	ListAttempts(ctx context.Context, paymentID string) ([]payment.Attempt, error)
-	StartAttemptWithDecision(ctx context.Context, paymentID, channelID string, dec *store.RoutingDecision) (payment.Attempt, error)
+	StartClaimedAttempt(ctx context.Context, p payment.Payment, channelID string, dec *store.RoutingDecision, protectedFor time.Duration) (payment.Attempt, error)
 	CompleteAttempt(ctx context.Context, c store.Completion) (bool, error)
-	TransitionStatusAt(ctx context.Context, id string, from, to payment.State, nextRunAt time.Time, reason string) (bool, error)
+	TransitionClaimedPayment(ctx context.Context, p payment.Payment, to payment.State, nextRunAt time.Time, reason string) (bool, error)
 }
 
 // Router выбирает канал с учётом уже сделанных попыток.
@@ -130,7 +130,7 @@ func (w *Worker) loop(ctx context.Context) {
 // UNKNOWN и ненужную сверку, хотя канал мог спокойно ответить. Время вызова
 // ограничено ChargeTimeout, подготовка и запись результата — PersistTimeout.
 func (w *Worker) ProcessOne(ctx context.Context) (bool, error) {
-	p, ok, err := w.store.ClaimPayment(ctx, w.clock.Now())
+	p, ok, err := w.store.ClaimPaymentFor(ctx, w.clock.Now(), 2*w.cfg.PersistTimeout)
 	if err != nil {
 		return false, fmt.Errorf("worker: взять платёж: %w", err)
 	}
@@ -163,9 +163,15 @@ func (w *Worker) process(ctx context.Context, p payment.Payment) error {
 
 	// Попытка пишется в БД ДО обращения к каналу: если процесс упадёт посреди
 	// вызова, в БД останется STARTED, и сверщик выяснит исход по ключу попытки.
-	att, err := w.store.StartAttemptWithDecision(prepareCtx, p.ID, dec.ChannelID,
-		&store.RoutingDecision{Strategy: dec.Strategy, Details: dec.Details})
+	// The dispatch context starts before the database call. The database lease
+	// also covers preparation/commit and a separate timeout to persist the result.
+	dispatchCtx, cancelDispatch := context.WithTimeout(ctx, w.cfg.PersistTimeout+w.cfg.ChargeTimeout)
+	defer cancelDispatch()
+	att, err := w.store.StartClaimedAttempt(prepareCtx, p, dec.ChannelID,
+		&store.RoutingDecision{Strategy: dec.Strategy, Details: dec.Details}, w.cfg.ChargeTimeout+2*w.cfg.PersistTimeout)
 	switch {
+	case errors.Is(err, store.ErrStateChanged):
+		return nil
 	case errors.Is(err, store.ErrLiveAttemptExists):
 		// У платежа уже есть незавершённая попытка — исход неизвестен, повторять нельзя.
 		return w.finish(ctx, p, payment.Reconciling, w.cfg.ReconcileDelay, "уже есть незавершённая попытка")
@@ -176,7 +182,7 @@ func (w *Worker) process(ctx context.Context, p payment.Payment) error {
 	}
 
 	cancelPrepare()
-	res := w.charge(ctx, ch, att, p)
+	res := w.charge(dispatchCtx, ch, att, p)
 	pl := w.plan(res, att.AttemptNo)
 
 	var next time.Time
@@ -210,6 +216,9 @@ func (w *Worker) process(ctx context.Context, p payment.Payment) error {
 func (w *Worker) charge(ctx context.Context, ch channel.PaymentChannel, att payment.Attempt, p payment.Payment) channel.ChargeResult {
 	cctx, cancel := context.WithTimeout(ctx, w.cfg.ChargeTimeout)
 	defer cancel()
+	if err := cctx.Err(); err != nil {
+		return channel.ChargeResult{Outcome: channel.Unknown, Reason: err.Error()}
+	}
 	res, err := ch.Charge(cctx, att.ChannelKey(), p.Amount, p.Currency)
 	if err != nil {
 		return channel.ChargeResult{Outcome: channel.Unknown, Reason: err.Error()}
@@ -270,7 +279,7 @@ func (w *Worker) finish(ctx context.Context, p payment.Payment, to payment.State
 	}
 	pctx, cancel := w.persistCtx(ctx)
 	defer cancel()
-	ok, err := w.store.TransitionStatusAt(pctx, p.ID, payment.Processing, to, next, reason)
+	ok, err := w.store.TransitionClaimedPayment(pctx, p, to, next, reason)
 	if err != nil {
 		return fmt.Errorf("worker: перевести платёж %s в %s: %w", p.ID, to, err)
 	}

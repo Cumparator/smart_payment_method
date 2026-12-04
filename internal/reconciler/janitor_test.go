@@ -32,6 +32,10 @@ func (s *janitorStore) MoveStaleAttemptsToReconciliation(_ context.Context, stal
 	return s.moved, s.err
 }
 
+func (s *janitorStore) RequeueStaleClaims(ctx context.Context, _, _ time.Time, _ int) (int, error) {
+	return 0, ctx.Err()
+}
+
 func TestJanitorScanOnceUsesAgeAndBatchLimit(t *testing.T) {
 	now := time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)
 	st := &janitorStore{moved: 2}

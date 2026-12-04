@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"errors"
 	"time"
 
 	"github.com/Cumparator/smart_payment_method/internal/payment"
@@ -33,9 +32,10 @@ func (d *DB) MoveStaleAttemptsToReconciliation(ctx context.Context, staleBefore,
 			WHERE a.state = 'STARTED'
 			  AND a.started_at <= $1
 			  AND p.state = $2
+			  AND p.next_run_at <= clock_timestamp()
 			ORDER BY a.started_at, a.payment_id, a.attempt_no
 			LIMIT $3
-			FOR UPDATE OF a SKIP LOCKED`, staleBefore, string(payment.Processing), limit)
+			FOR UPDATE OF a, p SKIP LOCKED`, staleBefore, string(payment.Processing), limit)
 		if err != nil {
 			return err
 		}
@@ -55,20 +55,6 @@ func (d *DB) MoveStaleAttemptsToReconciliation(ctx context.Context, staleBefore,
 		}
 
 		for _, candidate := range candidates {
-			// Lock the payment after the attempt, matching CompleteAttempt's lock
-			// order and avoiding a race with a worker finishing the channel call.
-			var state payment.State
-			err := tx.QueryRow(ctx, `SELECT state FROM payments WHERE id = $1 FOR UPDATE`, candidate.paymentID).Scan(&state)
-			if errors.Is(err, pgx.ErrNoRows) {
-				continue
-			}
-			if err != nil {
-				return err
-			}
-			if state != payment.Processing {
-				continue
-			}
-
 			tag, err := tx.Exec(ctx, `
 				UPDATE attempts
 				SET state = 'UNKNOWN', finished_at = NULL
@@ -98,4 +84,64 @@ func (d *DB) MoveStaleAttemptsToReconciliation(ctx context.Context, staleBefore,
 		return 0, err
 	}
 	return moved, nil
+}
+
+// RequeueStaleClaims recovers payments abandoned before a worker wrote a live
+// attempt. A prior technical error or confirmed cancellation can be retried.
+func (d *DB) RequeueStaleClaims(ctx context.Context, staleBefore, nextRunAt time.Time, limit int) (int, error) {
+	if limit <= 0 {
+		return 0, nil
+	}
+	const unresolvedAttempt = `
+        SELECT 1 FROM attempts a
+        WHERE a.payment_id = p.id AND a.state NOT IN ('CHANNEL_ERROR', 'CANCELLED')`
+
+	requeued := 0
+	err := d.Tx(ctx, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
+            SELECT p.id
+            FROM payments p
+            WHERE p.state = 'PROCESSING'
+              AND p.updated_at <= $1
+              AND p.next_run_at <= clock_timestamp()
+              AND NOT EXISTS (`+unresolvedAttempt+`)
+            ORDER BY p.updated_at, p.id
+            LIMIT $2
+            FOR UPDATE OF p SKIP LOCKED`, staleBefore, limit)
+		if err != nil {
+			return err
+		}
+		ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			return err
+		}
+
+		for _, id := range ids {
+			// Recheck with the payment locked and a fresh snapshot. An attempt
+			// might have been committed while the candidate query was starting.
+			var safe bool
+			err := tx.QueryRow(ctx, `
+                SELECT NOT EXISTS (`+unresolvedAttempt+`) FROM payments p WHERE p.id = $1`, id).Scan(&safe)
+			if err != nil {
+				return err
+			}
+			if !safe {
+				continue
+			}
+			ok, err := moveState(ctx, tx, id, payment.Processing, payment.Received,
+				nextRunAt, "захват платежа истёк до начала попытки")
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return ErrStateChanged
+			}
+			requeued++
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return requeued, nil
 }
