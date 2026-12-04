@@ -86,7 +86,7 @@ func TestPlaceIsReleasedWhenAttemptCannotStart(t *testing.T) {
 // refuseStart не даёт начать попытку: попытки платежа исчерпаны.
 type refuseStart struct{ *fakeStore }
 
-func (refuseStart) StartAttemptWithDecision(context.Context, string, string, *store.RoutingDecision) (payment.Attempt, error) {
+func (refuseStart) StartClaimedAttempt(context.Context, payment.Payment, string, *store.RoutingDecision, time.Duration) (payment.Attempt, error) {
 	return payment.Attempt{}, store.ErrMaxAttempts
 }
 

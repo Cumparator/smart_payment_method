@@ -56,15 +56,34 @@ func (d *DB) StartAttempt(ctx context.Context, paymentID, channelID string) (pay
 // (routing_decisions) пишется в той же транзакции, что и попытка: попытки без
 // объяснения выбора канала не бывает. dec == nil — решение не пишется.
 func (d *DB) StartAttemptWithDecision(ctx context.Context, paymentID, channelID string, dec *RoutingDecision) (payment.Attempt, error) {
+	return d.startAttempt(ctx, paymentID, channelID, dec, time.Time{}, 0)
+}
+
+// StartClaimedAttempt starts an attempt only while the worker still owns its
+// claim. In PROCESSING, next_run_at holds the time before which the janitor
+// must leave the attempt to the worker. Use the database clock to set it.
+func (d *DB) StartClaimedAttempt(ctx context.Context, p payment.Payment, channelID string, dec *RoutingDecision, protectedFor time.Duration) (payment.Attempt, error) {
+	if p.UpdatedAt.IsZero() {
+		return payment.Attempt{}, ErrStateChanged
+	}
+	return d.startAttempt(ctx, p.ID, channelID, dec, p.UpdatedAt, protectedFor)
+}
+
+func (d *DB) startAttempt(ctx context.Context, paymentID, channelID string, dec *RoutingDecision, claimedAt time.Time, protectedFor time.Duration) (payment.Attempt, error) {
 	var att payment.Attempt
 	err := d.Tx(ctx, func(tx pgx.Tx) error {
 		var no int
 		err := tx.QueryRow(ctx, `
-			UPDATE payments SET attempts_count = attempts_count + 1, updated_at = now()
-			WHERE id = $1 AND attempts_count < $2
-			RETURNING attempts_count`, paymentID, payment.MaxAttempts).Scan(&no)
+			UPDATE payments
+            SET attempts_count = attempts_count + 1,
+                updated_at = GREATEST(clock_timestamp(), updated_at + interval '1 microsecond'),
+                next_run_at = CASE WHEN $3::timestamptz IS NULL THEN next_run_at
+                    ELSE clock_timestamp() + $4::bigint * interval '1 microsecond' END
+            WHERE id = $1 AND attempts_count < $2
+              AND ($3::timestamptz IS NULL OR (state = 'PROCESSING' AND updated_at = $3))
+            RETURNING attempts_count`, paymentID, payment.MaxAttempts, nextRunArg(claimedAt), protectedFor.Microseconds()).Scan(&no)
 		if errors.Is(err, pgx.ErrNoRows) {
-			return classifyStartRefusal(ctx, tx, paymentID)
+			return classifyStartRefusal(ctx, tx, paymentID, claimedAt)
 		}
 		if err != nil {
 			return err
@@ -98,19 +117,24 @@ func (d *DB) StartAttemptWithDecision(ctx context.Context, paymentID, channelID 
 }
 
 // classifyStartRefusal объясняет, почему не удалось занять номер попытки.
-func classifyStartRefusal(ctx context.Context, tx pgx.Tx, paymentID string) error {
+func classifyStartRefusal(ctx context.Context, tx pgx.Tx, paymentID string, claimedAt time.Time) error {
 	var count int
 	var live bool
+	var state payment.State
+	var updatedAt time.Time
 	err := tx.QueryRow(ctx, `
-		SELECT p.attempts_count,
+		SELECT p.attempts_count, p.state, p.updated_at,
 		       EXISTS (SELECT 1 FROM attempts a
 		               WHERE a.payment_id = p.id AND a.state IN ('STARTED', 'UNKNOWN'))
-		FROM payments p WHERE p.id = $1`, paymentID).Scan(&count, &live)
+		FROM payments p WHERE p.id = $1`, paymentID).Scan(&count, &state, &updatedAt, &live)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrPaymentNotFound
 	}
 	if err != nil {
 		return err
+	}
+	if !claimedAt.IsZero() && (state != payment.Processing || !updatedAt.Equal(claimedAt)) {
+		return ErrStateChanged
 	}
 	if live {
 		return ErrLiveAttemptExists

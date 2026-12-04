@@ -8,7 +8,9 @@ import (
 	"os"
 
 	"github.com/Cumparator/smart_payment_method/internal/api"
+	"github.com/Cumparator/smart_payment_method/internal/clock"
 	"github.com/Cumparator/smart_payment_method/internal/config"
+	"github.com/Cumparator/smart_payment_method/internal/reconciler"
 	"github.com/Cumparator/smart_payment_method/internal/store"
 )
 
@@ -36,6 +38,13 @@ func main() {
 		os.Exit(1)
 	}
 	defer db.Close()
+
+	janitor := reconciler.NewJanitor(db, clock.Real{}, reconciler.JanitorConfig{
+		PollInterval: cfg.ReconcilerInterval,
+		StaleAfter:   cfg.StaleAttemptAfter,
+		BatchSize:    cfg.ReconcilerBatchSize,
+	}, slog.Default())
+	go janitor.Run(context.Background())
 
 	h := api.New(db)
 	mux := http.NewServeMux()

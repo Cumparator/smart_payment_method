@@ -8,6 +8,7 @@ import (
 	"os"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/Cumparator/smart_payment_method/internal/payment"
 )
@@ -185,5 +186,58 @@ func TestStartAttemptConcurrent(t *testing.T) {
 	}
 	if list, err := db.ListAttempts(ctx, id); err != nil || len(list) != 1 {
 		t.Fatalf("ListAttempts: len=%d err=%v", len(list), err)
+	}
+}
+
+func TestMoveStaleAttemptsToReconciliation(t *testing.T) {
+	db, ctx := testDB(t), context.Background()
+	staleID := newPayment(t, db)
+	stale, err := db.StartAttempt(ctx, staleID, "ch_balanced")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	freshID := newPayment(t, db)
+	fresh, err := db.StartAttempt(ctx, freshID, "ch_balanced")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	cutoff := time.Date(1999, 1, 1, 0, 0, 0, 0, time.UTC)
+	if _, err := db.Pool.Exec(ctx, `UPDATE attempts SET started_at = $1 WHERE payment_id = $2 AND attempt_no = $3`, cutoff.Add(-time.Second), staleID, stale.AttemptNo); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Pool.Exec(ctx, `UPDATE attempts SET started_at = $1 WHERE payment_id = $2 AND attempt_no = $3`, now, freshID, fresh.AttemptNo); err != nil {
+		t.Fatal(err)
+	}
+
+	moved, err := db.MoveStaleAttemptsToReconciliation(ctx, cutoff, now, 10)
+	if err != nil || moved != 1 {
+		t.Fatalf("MoveStaleAttemptsToReconciliation: moved=%d err=%v, want 1/nil", moved, err)
+	}
+
+	gotAttempt, found, err := db.GetLiveAttempt(ctx, staleID)
+	if err != nil || !found || gotAttempt.State != payment.AttemptUnknown || gotAttempt.FinishedAt != nil {
+		t.Fatalf("stale attempt=%+v found=%v err=%v, want live UNKNOWN", gotAttempt, found, err)
+	}
+	gotPayment, err := db.GetPayment(ctx, staleID)
+	if err != nil || gotPayment.State != payment.Reconciling || !gotPayment.NextRunAt.Equal(now) {
+		t.Fatalf("stale payment=%+v err=%v, want immediately due RECONCILING", gotPayment, err)
+	}
+	var events int
+	if err := db.Pool.QueryRow(ctx, `SELECT count(*) FROM payment_events WHERE payment_id = $1 AND from_state = 'PROCESSING' AND to_state = 'RECONCILING'`, staleID).Scan(&events); err != nil || events != 1 {
+		t.Fatalf("reconciliation events=%d err=%v, want 1/nil", events, err)
+	}
+
+	if live, found, err := db.GetLiveAttempt(ctx, freshID); err != nil || !found || live.AttemptNo != fresh.AttemptNo || live.State != payment.AttemptStarted {
+		t.Fatalf("fresh attempt=%+v found=%v err=%v, should remain STARTED", live, found, err)
+	}
+	if p, err := db.GetPayment(ctx, freshID); err != nil || p.State != payment.Processing {
+		t.Fatalf("fresh payment=%+v err=%v, should remain PROCESSING", p, err)
+	}
+
+	if moved, err := db.MoveStaleAttemptsToReconciliation(ctx, cutoff, now, 10); err != nil || moved != 0 {
+		t.Fatalf("repeated scan: moved=%d err=%v, want 0/nil", moved, err)
 	}
 }
