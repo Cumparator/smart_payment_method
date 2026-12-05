@@ -8,6 +8,7 @@ import (
 
 	"github.com/Cumparator/smart_payment_method/internal/channel"
 	"github.com/Cumparator/smart_payment_method/internal/payment"
+	"github.com/Cumparator/smart_payment_method/internal/simulator"
 	"github.com/Cumparator/smart_payment_method/internal/strategy"
 )
 
@@ -138,6 +139,43 @@ func TestRunNoMoneyLost(t *testing.T) {
 			if len(p.Attempts) == 0 || len(p.Attempts) > payment.MaxAttempts {
 				t.Fatalf("%s: платёж %s, попыток %d", name, p.ID, len(p.Attempts))
 			}
+		}
+	}
+}
+
+func TestRunThousandPaymentsLedgerTotalMatchesSuccessfulPayments(t *testing.T) {
+	sc, err := Generate(Options{Seed: 22, Payments: 1000, Duration: 24 * time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sc.Payments) != 1000 {
+		t.Fatalf("сценарий содержит %d платежей, ожидалось 1000", len(sc.Payments))
+	}
+
+	for _, strat := range []strategy.Strategy{strategy.Cheapest{}, expectedCost} {
+		r := mustRun(t, sc, strat, 22)
+		var chargedTotal, succeededTotal int64
+		var chargedCount, succeededCount int
+		for _, entries := range r.Ledgers {
+			for _, entry := range entries {
+				if entry.Status == simulator.Charged {
+					chargedTotal += entry.Amount
+					chargedCount++
+				}
+			}
+		}
+		for _, p := range r.Payments {
+			if p.Final == payment.Succeeded {
+				succeededTotal += p.Amount
+				succeededCount++
+			}
+		}
+		if succeededCount == 0 || chargedCount == 0 {
+			t.Fatalf("%s: тестовый прогон не создал успешных платежей и списаний", strat.Name())
+		}
+		if chargedTotal != succeededTotal {
+			t.Errorf("%s: сумма списаний %d не равна сумме успешных платежей %d (списаний %d, платежей %d)",
+				strat.Name(), chargedTotal, succeededTotal, chargedCount, succeededCount)
 		}
 	}
 }
