@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 )
 
 // ChannelRecord is the persisted configuration of a payment channel.
@@ -14,6 +15,35 @@ type ChannelRecord struct {
 	IsEnabled    bool
 	AvgLatencyMS int
 	Config       json.RawMessage
+}
+
+// ChannelStats summarizes the recorded attempts for a channel.
+type ChannelStats struct {
+	Attempts     int64 `json:"attempts"`
+	Approved     int64 `json:"approved"`
+	Declined     int64 `json:"declined"`
+	ChannelError int64 `json:"channel_errors"`
+	Started      int64 `json:"started"`
+	Unknown      int64 `json:"unknown"`
+	Cancelled    int64 `json:"cancelled"`
+	InFlight     int64 `json:"in_flight"`
+}
+
+// ChannelOverview is the channel configuration and its persisted runtime view.
+// Load is a ratio in [0,1], estimated as in-flight attempts divided by the
+// channel's expected concurrency (RPS limit multiplied by average latency).
+type ChannelOverview struct {
+	ID        string       `json:"id"`
+	Name      string       `json:"name"`
+	Status    string       `json:"status"`
+	Enabled   bool         `json:"enabled"`
+	Load      float64      `json:"load"`
+	LatencyMS int          `json:"latency_ms"`
+	Stats     ChannelStats `json:"stats"`
+}
+
+type channelLoadConfig struct {
+	RPSLimit float64 `json:"rps_limit"`
 }
 
 // ListChannels returns all configured channels in a stable order.
@@ -39,4 +69,63 @@ func (d *DB) ListChannels(ctx context.Context) ([]ChannelRecord, error) {
 		return nil, fmt.Errorf("iterate channels: %w", err)
 	}
 	return channels, nil
+}
+
+// ListChannelOverview returns channel state, persisted attempt statistics, and
+// an estimated load in stable channel ID order.
+func (d *DB) ListChannelOverview(ctx context.Context) ([]ChannelOverview, error) {
+	rows, err := d.Pool.Query(ctx, `
+		SELECT c.id, c.name, c.is_enabled, c.avg_latency_ms, c.config,
+		       COALESCE((
+		           SELECT ce.to_state FROM channel_events ce
+		           WHERE ce.channel_id = c.id
+		           ORDER BY ce.at DESC, ce.id DESC LIMIT 1
+		       ), 'CLOSED') AS status,
+		       COUNT(a.id) AS attempts,
+		       COUNT(a.id) FILTER (WHERE a.state = 'APPROVED') AS approved,
+		       COUNT(a.id) FILTER (WHERE a.state = 'DECLINED') AS declined,
+		       COUNT(a.id) FILTER (WHERE a.state = 'CHANNEL_ERROR') AS channel_errors,
+		       COUNT(a.id) FILTER (WHERE a.state = 'STARTED') AS started,
+		       COUNT(a.id) FILTER (WHERE a.state = 'UNKNOWN') AS unknown,
+		       COUNT(a.id) FILTER (WHERE a.state = 'CANCELLED') AS cancelled,
+		       COUNT(a.id) FILTER (WHERE a.state IN ('STARTED', 'UNKNOWN')) AS in_flight
+		FROM channels c
+		LEFT JOIN attempts a ON a.channel_id = c.id
+		GROUP BY c.id
+		ORDER BY c.id`)
+	if err != nil {
+		return nil, fmt.Errorf("list channel overview: %w", err)
+	}
+	defer rows.Close()
+
+	items := make([]ChannelOverview, 0)
+	for rows.Next() {
+		var item ChannelOverview
+		var configJSON []byte
+		if err := rows.Scan(
+			&item.ID, &item.Name, &item.Enabled, &item.LatencyMS, &configJSON,
+			&item.Status, &item.Stats.Attempts, &item.Stats.Approved,
+			&item.Stats.Declined, &item.Stats.ChannelError, &item.Stats.Started,
+			&item.Stats.Unknown, &item.Stats.Cancelled, &item.Stats.InFlight,
+		); err != nil {
+			return nil, fmt.Errorf("scan channel overview: %w", err)
+		}
+
+		if !item.Enabled {
+			item.Status = "DISABLED"
+		}
+		var config channelLoadConfig
+		if err := json.Unmarshal(configJSON, &config); err != nil {
+			return nil, fmt.Errorf("decode load config for channel %q: %w", item.ID, err)
+		}
+		capacity := config.RPSLimit * float64(item.LatencyMS) / 1000
+		if capacity > 0 {
+			item.Load = math.Min(1, float64(item.Stats.InFlight)/capacity)
+		}
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate channel overview: %w", err)
+	}
+	return items, nil
 }

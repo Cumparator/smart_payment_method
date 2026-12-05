@@ -63,6 +63,7 @@ func main() {
 	})
 	mux.HandleFunc("POST /payments", h.CreatePayment)
 	mux.HandleFunc("GET /payments/{id}", h.GetPayment)
+	mux.HandleFunc("GET /channels", h.ListChannels)
 
 	slog.Info("listening", "addr", cfg.Addr)
 	if err := http.ListenAndServe(cfg.Addr, mux); err != nil {
