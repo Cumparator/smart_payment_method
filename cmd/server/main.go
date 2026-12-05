@@ -46,6 +46,16 @@ func main() {
 	}, slog.Default())
 	go janitor.Run(context.Background())
 
+	channels, err := buildSimulatorChannels(context.Background(), db)
+	if err != nil {
+		slog.Error("channels", "err", err)
+		os.Exit(1)
+	}
+	paymentReconciler := reconciler.NewReconciler(db, channels, clock.Real{}, reconciler.ReconcilerConfig{
+		PollInterval: cfg.ReconcilerInterval,
+	}, slog.Default())
+	go paymentReconciler.Run(context.Background())
+
 	h := api.New(db)
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -53,6 +63,7 @@ func main() {
 	})
 	mux.HandleFunc("POST /payments", h.CreatePayment)
 	mux.HandleFunc("GET /payments/{id}", h.GetPayment)
+	mux.HandleFunc("GET /channels", h.ListChannels)
 
 	slog.Info("listening", "addr", cfg.Addr)
 	if err := http.ListenAndServe(cfg.Addr, mux); err != nil {

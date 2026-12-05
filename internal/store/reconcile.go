@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/Cumparator/smart_payment_method/internal/payment"
@@ -13,6 +14,116 @@ const staleAttemptReason = "попытка зависла после перез�
 type staleAttempt struct {
 	paymentID string
 	attemptNo int
+}
+
+// ReconciliationJob is an UNKNOWN attempt claimed for status lookup. The
+// payment's UpdatedAt is a fencing token: a stale reconciler cannot finish a
+// job reclaimed by another instance.
+type ReconciliationJob struct {
+	Payment payment.Payment
+	Attempt payment.Attempt
+}
+
+// ClaimReconciliation reserves one due reconciliation job for lease. A short
+// database transaction and SKIP LOCKED let several reconcilers share the queue.
+func (d *DB) ClaimReconciliation(ctx context.Context, lease time.Duration) (ReconciliationJob, bool, error) {
+	if lease <= 0 {
+		lease = 30 * time.Second
+	}
+	var job ReconciliationJob
+	found := false
+	err := d.Tx(ctx, func(tx pgx.Tx) error {
+		var p payment.Payment
+		var a payment.Attempt
+		err := tx.QueryRow(ctx, `
+			SELECT p.id, p.idempotency_key, p.amount, p.currency, p.state,
+			       p.attempts_count, p.next_run_at, p.created_at, p.updated_at,
+			       a.payment_id, a.attempt_no, a.channel_id, a.state, a.started_at, a.finished_at
+			FROM payments p
+		JOIN attempts a ON a.payment_id = p.id
+		WHERE p.state = $1 AND p.next_run_at <= clock_timestamp() AND a.state = $2
+		ORDER BY p.next_run_at, p.id, a.attempt_no
+		LIMIT 1
+		FOR UPDATE OF p, a SKIP LOCKED`,
+			string(payment.Reconciling), string(payment.AttemptUnknown)).Scan(
+			&p.ID, &p.IdempotencyKey, &p.Amount, &p.Currency, &p.State,
+			&p.AttemptsCount, &p.NextRunAt, &p.CreatedAt, &p.UpdatedAt,
+			&a.PaymentID, &a.AttemptNo, &a.ChannelID, &a.State, &a.StartedAt, &a.FinishedAt)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+
+		var nextRunAt time.Time
+		err = tx.QueryRow(ctx, `
+			UPDATE payments
+			SET next_run_at = clock_timestamp() + $2::bigint * interval '1 microsecond',
+			    updated_at = GREATEST(clock_timestamp(), updated_at + interval '1 microsecond')
+			WHERE id = $1 AND state = $3
+			RETURNING updated_at, next_run_at`,
+			p.ID, lease.Microseconds(), string(payment.Reconciling)).Scan(&p.UpdatedAt, &nextRunAt)
+		if err != nil {
+			return err
+		}
+		p.NextRunAt = nextRunAt
+		job = ReconciliationJob{Payment: p, Attempt: a}
+		found = true
+		return nil
+	})
+	if err != nil {
+		return ReconciliationJob{}, false, err
+	}
+	return job, found, nil
+}
+
+// ResolveReconciliation atomically updates an UNKNOWN attempt (when attemptTo
+// is non-empty) and its RECONCILING payment. An empty attemptTo leaves the
+// attempt UNKNOWN for manual review.
+func (d *DB) ResolveReconciliation(ctx context.Context, job ReconciliationJob, attemptTo payment.AttemptState, paymentTo payment.State, nextRunAt time.Time, reason string) (bool, error) {
+	if attemptTo != "" {
+		if err := payment.ValidateAttemptTransition(payment.AttemptUnknown, attemptTo); err != nil {
+			return false, err
+		}
+	}
+	if err := payment.ValidateTransition(payment.Reconciling, paymentTo); err != nil {
+		return false, err
+	}
+	resolved := false
+	err := d.Tx(ctx, func(tx pgx.Tx) error {
+		if attemptTo != "" {
+			tag, err := tx.Exec(ctx, `
+				UPDATE attempts
+				SET state = $1, finished_at = now()
+				WHERE payment_id = $2 AND attempt_no = $3 AND state = $4`,
+				string(attemptTo), job.Attempt.PaymentID, job.Attempt.AttemptNo, string(payment.AttemptUnknown))
+			if err != nil {
+				return err
+			}
+			if tag.RowsAffected() == 0 {
+				return nil
+			}
+		}
+
+		updatedAt, err := moveStateChecked(ctx, tx, job.Payment.ID, payment.Reconciling, paymentTo,
+			nextRunAt, reason, job.Payment.UpdatedAt)
+		if err != nil {
+			return err
+		}
+		if updatedAt.IsZero() {
+			if attemptTo != "" {
+				return ErrStateChanged // roll back the attempt transition too
+			}
+			return nil
+		}
+		resolved = true
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return resolved, nil
 }
 
 // MoveStaleAttemptsToReconciliation marks old STARTED attempts UNKNOWN and
