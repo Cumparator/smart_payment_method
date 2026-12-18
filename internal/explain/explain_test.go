@@ -26,6 +26,14 @@ func TestPhraseHandlesUnknownReason(t *testing.T) {
 	}
 }
 
+func TestPhraseRoundsToKopecks(t *testing.T) {
+	got := Phrase("expected_cost", json.RawMessage(`{"chosen":"a","candidates":[{"channel_id":"a","score":739.8847385039473,"fee":153.70000000000002}]}`))
+	want := "Выбран a по стратегии «expected_cost» (оценка 739.88, комиссия 153.7 коп.)."
+	if got != want {
+		t.Fatalf("Phrase() = %q, want %q", got, want)
+	}
+}
+
 func TestPhraseHandlesMalformedDecision(t *testing.T) {
 	if got := Phrase("cheapest", json.RawMessage(`{`)); got != "Не удалось сформировать объяснение выбора канала." {
 		t.Fatalf("Phrase() = %q", got)
