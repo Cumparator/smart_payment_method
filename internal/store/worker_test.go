@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -74,7 +75,8 @@ func TestCompleteAttemptRetry(t *testing.T) {
 	db, ctx := testDB(t), context.Background()
 	id := newPayment(t, db) // PROCESSING
 
-	dec := &RoutingDecision{Strategy: "cheapest", Details: []byte(`{"chosen":"ch_balanced"}`)}
+	decisionJSON := []byte(`{"amount":10000,"chosen":"ch_balanced","candidates":[{"channel_id":"ch_balanced","score":56,"p_success":0.92,"fee":56}],"excluded":[{"channel_id":"ch_slow","reason":"previous_channel_error"}]}`)
+	dec := &RoutingDecision{Strategy: "cheapest", Details: decisionJSON}
 	a, err := db.StartAttemptWithDecision(ctx, id, "ch_balanced", dec)
 	if err != nil {
 		t.Fatal(err)
@@ -82,6 +84,33 @@ func TestCompleteAttemptRetry(t *testing.T) {
 	var n int
 	if err := db.Pool.QueryRow(ctx, `SELECT count(*) FROM routing_decisions WHERE payment_id = $1 AND attempt_no = $2`, id, a.AttemptNo).Scan(&n); err != nil || n != 1 {
 		t.Fatalf("routing_decisions: n=%d err=%v", n, err)
+	}
+	var savedStrategy string
+	var savedDecision struct {
+		Amount     int64  `json:"amount"`
+		Chosen     string `json:"chosen"`
+		Candidates []struct {
+			ChannelID string  `json:"channel_id"`
+			Score     float64 `json:"score"`
+			PSuccess  float64 `json:"p_success"`
+			Fee       float64 `json:"fee"`
+		} `json:"candidates"`
+		Excluded []struct {
+			ChannelID string `json:"channel_id"`
+			Reason    string `json:"reason"`
+		} `json:"excluded"`
+	}
+	if err := db.Pool.QueryRow(ctx, `SELECT strategy, decision FROM routing_decisions WHERE payment_id = $1 AND attempt_no = $2`, id, a.AttemptNo).Scan(&savedStrategy, &decisionJSON); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(decisionJSON, &savedDecision); err != nil {
+		t.Fatalf("decode persisted decision: %v", err)
+	}
+	if savedStrategy != "cheapest" || savedDecision.Amount != 10000 || savedDecision.Chosen != "ch_balanced" ||
+		len(savedDecision.Candidates) != 1 || savedDecision.Candidates[0].ChannelID != "ch_balanced" || savedDecision.Candidates[0].Score != 56 ||
+		savedDecision.Candidates[0].PSuccess != 0.92 || savedDecision.Candidates[0].Fee != 56 ||
+		len(savedDecision.Excluded) != 1 || savedDecision.Excluded[0].ChannelID != "ch_slow" || savedDecision.Excluded[0].Reason != "previous_channel_error" {
+		t.Fatalf("маршрутное решение сохранено неполностью: strategy=%s decision=%+v", savedStrategy, savedDecision)
 	}
 
 	next := time.Now().Add(time.Minute).Truncate(time.Millisecond)

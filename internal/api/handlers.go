@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 
@@ -8,11 +9,17 @@ import (
 	"github.com/Cumparator/smart_payment_method/internal/store"
 )
 
-type Handler struct {
-	Store *store.DB
+type Backend interface {
+	CreatePayment(context.Context, payment.Payment) (payment.Payment, bool, error)
+	GetPayment(context.Context, string) (payment.Payment, error)
+	ListChannelOverview(context.Context) ([]store.ChannelOverview, error)
 }
 
-func New(s *store.DB) *Handler { return &Handler{Store: s} }
+type Handler struct {
+	Store Backend
+}
+
+func New(s Backend) *Handler { return &Handler{Store: s} }
 
 type createReq struct {
 	Amount   int64  `json:"amount"`
@@ -60,6 +67,20 @@ func (h *Handler) GetPayment(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(p)
+}
+
+// ListChannels returns each channel's state, estimated load, latency, and
+// persisted attempt statistics.
+func (h *Handler) ListChannels(w http.ResponseWriter, r *http.Request) {
+	channels, err := h.Store.ListChannelOverview(r.Context())
+	if err != nil {
+		http.Error(w, "could not load channels", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(channels); err != nil {
+		http.Error(w, "could not encode channels", http.StatusInternalServerError)
+	}
 }
 
 // helpers

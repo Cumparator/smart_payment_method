@@ -152,3 +152,37 @@ func TestJanitorSkipsLockedPaymentAndProcessesOtherAttempts(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestClaimAndResolveReconciliation(t *testing.T) {
+	db, ctx := testDB(t), context.Background()
+	id := newPayment(t, db)
+	att, err := db.StartAttempt(ctx, id, "reconcile-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := db.SetAttemptState(ctx, id, att.AttemptNo, payment.AttemptStarted, payment.AttemptUnknown); err != nil || !ok {
+		t.Fatalf("mark attempt unknown: ok=%v err=%v", ok, err)
+	}
+	if ok, err := db.TransitionStatusAt(ctx, id, payment.Processing, payment.Reconciling, time.Date(-4000, 1, 1, 0, 0, 0, 0, time.UTC), "test"); err != nil || !ok {
+		t.Fatalf("move payment to reconciliation: ok=%v err=%v", ok, err)
+	}
+
+	job, found, err := db.ClaimReconciliation(ctx, time.Minute)
+	if err != nil || !found || job.Payment.ID != id || job.Attempt.ChannelKey() != att.ChannelKey() {
+		t.Fatalf("ClaimReconciliation = %+v, %v, %v", job, found, err)
+	}
+	if nextJob, found, err := db.ClaimReconciliation(ctx, time.Minute); err != nil || (found && nextJob.Payment.ID == id) {
+		t.Fatalf("claimed job was returned twice: job=%+v found=%v err=%v", nextJob, found, err)
+	}
+	if ok, err := db.ResolveReconciliation(ctx, job, payment.AttemptApproved, payment.Succeeded, time.Time{}, "provider approved"); err != nil || !ok {
+		t.Fatalf("ResolveReconciliation: ok=%v err=%v", ok, err)
+	}
+	gotPayment, err := db.GetPayment(ctx, id)
+	if err != nil || gotPayment.State != payment.Succeeded {
+		t.Fatalf("payment = %s, err=%v; want SUCCEEDED", gotPayment.State, err)
+	}
+	gotAttempts, err := db.ListAttempts(ctx, id)
+	if err != nil || len(gotAttempts) != 1 || gotAttempts[0].State != payment.AttemptApproved {
+		t.Fatalf("attempts = %+v, err=%v; want one APPROVED", gotAttempts, err)
+	}
+}
