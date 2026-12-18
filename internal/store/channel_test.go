@@ -2,8 +2,10 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"math"
 	"testing"
+	"time"
 
 	"github.com/Cumparator/smart_payment_method/internal/payment"
 )
@@ -76,5 +78,33 @@ func TestListChannelOverview(t *testing.T) {
 	}
 	if ch = overview(); ch.Stats.Unknown != 1 || ch.Stats.InFlight != 0 || ch.Load != 0 {
 		t.Fatalf("payment under manual review: channel overview = %+v", ch)
+	}
+}
+
+func TestRecordChannelEvent(t *testing.T) {
+	db, ctx := testDB(t), context.Background()
+	channelID := "event-test-" + newUUID(t)
+	t.Cleanup(func() {
+		_, _ = db.Pool.Exec(context.Background(), `DELETE FROM channel_events WHERE channel_id = $1`, channelID)
+	})
+	at := time.Now().UTC().Truncate(time.Microsecond)
+
+	if err := db.RecordChannelEvent(ctx, ChannelEvent{ChannelID: channelID, From: "CLOSED", To: "OPEN", Reason: "5 ошибок подряд", At: at}); err != nil {
+		t.Fatal(err)
+	}
+	var from, to string
+	var details []byte
+	var got time.Time
+	if err := db.Pool.QueryRow(ctx,
+		`SELECT from_state, to_state, details, at FROM channel_events WHERE channel_id = $1`, channelID,
+	).Scan(&from, &to, &details, &got); err != nil {
+		t.Fatal(err)
+	}
+	var d map[string]string
+	if err := json.Unmarshal(details, &d); err != nil {
+		t.Fatal(err)
+	}
+	if from != "CLOSED" || to != "OPEN" || d["reason"] != "5 ошибок подряд" || !got.Equal(at) {
+		t.Fatalf("got %s→%s %v at %v", from, to, d, got)
 	}
 }
