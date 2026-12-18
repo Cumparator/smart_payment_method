@@ -18,6 +18,19 @@ type simulatorChannelConfig struct {
 	Tariff      channel.Tariff `json:"tariff"`
 }
 
+func (c simulatorChannelConfig) remainingRate() (float64, bool) {
+	successRate := 1.0
+	if c.SuccessRate != nil {
+		successRate = *c.SuccessRate
+	}
+	remainder := 1 - (successRate + c.ErrorRate)
+	// Allow rounding at the boundary where the two rates add up to one.
+	const roundingTolerance = 1e-15
+	valid := successRate >= 0 && successRate <= 1 &&
+		c.ErrorRate >= 0 && c.ErrorRate <= 1 && remainder >= -roundingTolerance
+	return max(0, remainder), valid
+}
+
 func buildSimulatorChannels(ctx context.Context, db *store.DB) ([]channel.PaymentChannel, error) {
 	rows, err := db.ListChannels(ctx)
 	if err != nil {
@@ -31,12 +44,8 @@ func buildSimulatorChannels(ctx context.Context, db *store.DB) ([]channel.Paymen
 		if err := json.Unmarshal(row.Config, &settings); err != nil {
 			return nil, fmt.Errorf("decode channel %s config: %w", row.ID, err)
 		}
-		successRate := 1.0
-		if settings.SuccessRate != nil {
-			successRate = *settings.SuccessRate
-		}
-		remainder := 1 - successRate - settings.ErrorRate
-		if successRate < 0 || successRate > 1 || settings.ErrorRate < 0 || settings.ErrorRate > 1 || remainder < 0 {
+		remainder, valid := settings.remainingRate()
+		if !valid {
 			return nil, fmt.Errorf("channel %s has invalid success/error rates", row.ID)
 		}
 		cfg := simulator.Config{

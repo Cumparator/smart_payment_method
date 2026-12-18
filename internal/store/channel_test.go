@@ -35,24 +35,46 @@ func TestListChannelOverview(t *testing.T) {
 	if ok, err := db.SetAttemptState(ctx, paymentID, first.AttemptNo, payment.AttemptStarted, payment.AttemptApproved); err != nil || !ok {
 		t.Fatalf("approve first attempt: ok=%v err=%v", ok, err)
 	}
-	if _, err := db.StartAttempt(ctx, paymentID, channelID); err != nil {
-		t.Fatal(err)
-	}
-
-	channels, err := db.ListChannelOverview(ctx)
+	second, err := db.StartAttempt(ctx, paymentID, channelID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, ch := range channels {
-		if ch.ID != channelID {
-			continue
+
+	overview := func() ChannelOverview {
+		t.Helper()
+		channels, err := db.ListChannelOverview(ctx)
+		if err != nil {
+			t.Fatal(err)
 		}
-		if ch.Status != "OPEN" || !ch.Enabled || ch.LatencyMS != 500 ||
-			ch.Stats.Attempts != 2 || ch.Stats.Approved != 1 || ch.Stats.Started != 1 ||
-			ch.Stats.InFlight != 1 || math.Abs(ch.Load-1) > 1e-9 {
-			t.Fatalf("channel overview = %+v", ch)
+		for _, ch := range channels {
+			if ch.ID == channelID {
+				return ch
+			}
 		}
-		return
+		t.Fatalf("channel %q not present in overview", channelID)
+		return ChannelOverview{}
 	}
-	t.Fatalf("channel %q not present in overview", channelID)
+	ch := overview()
+	if ch.Status != "OPEN" || !ch.Enabled || ch.LatencyMS != 500 ||
+		ch.Stats.Attempts != 2 || ch.Stats.Approved != 1 || ch.Stats.Started != 1 ||
+		ch.Stats.InFlight != 1 || math.Abs(ch.Load-1) > 1e-9 {
+		t.Fatalf("channel overview = %+v", ch)
+	}
+
+	if ok, err := db.SetAttemptState(ctx, paymentID, second.AttemptNo, payment.AttemptStarted, payment.AttemptUnknown); err != nil || !ok {
+		t.Fatalf("mark attempt unknown: ok=%v err=%v", ok, err)
+	}
+	if ok, err := db.TransitionStatus(ctx, paymentID, payment.Processing, payment.Reconciling, "test"); err != nil || !ok {
+		t.Fatalf("move to reconciliation: ok=%v err=%v", ok, err)
+	}
+	if ch = overview(); ch.Stats.Unknown != 1 || ch.Stats.InFlight != 1 {
+		t.Fatalf("reconciling payment: channel overview = %+v", ch)
+	}
+
+	if ok, err := db.TransitionStatus(ctx, paymentID, payment.Reconciling, payment.ManualReview, "test"); err != nil || !ok {
+		t.Fatalf("move to manual review: ok=%v err=%v", ok, err)
+	}
+	if ch = overview(); ch.Stats.Unknown != 1 || ch.Stats.InFlight != 0 || ch.Load != 0 {
+		t.Fatalf("payment under manual review: channel overview = %+v", ch)
+	}
 }

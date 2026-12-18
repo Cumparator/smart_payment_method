@@ -88,9 +88,12 @@ func (d *DB) ListChannelOverview(ctx context.Context) ([]ChannelOverview, error)
 		       COUNT(a.id) FILTER (WHERE a.state = 'STARTED') AS started,
 		       COUNT(a.id) FILTER (WHERE a.state = 'UNKNOWN') AS unknown,
 		       COUNT(a.id) FILTER (WHERE a.state = 'CANCELLED') AS cancelled,
-		       COUNT(a.id) FILTER (WHERE a.state IN ('STARTED', 'UNKNOWN')) AS in_flight
+		       COUNT(a.id) FILTER (
+		           WHERE a.state IN ('STARTED', 'UNKNOWN') AND p.state <> 'MANUAL_REVIEW'
+		       ) AS in_flight
 		FROM channels c
 		LEFT JOIN attempts a ON a.channel_id = c.id
+		LEFT JOIN payments p ON p.id = a.payment_id
 		GROUP BY c.id
 		ORDER BY c.id`)
 	if err != nil {
