@@ -2,12 +2,14 @@ import { useState } from 'react';
 import { useMutation, useQuery } from '@tanstack/react-query';
 import { Plus, RefreshCw, Search, X } from 'lucide-react';
 import { toast } from 'sonner';
-import { createPayment, getPayment, type Payment } from '../api/payments';
+import { createPayment, getPayment, getPaymentTimeline, type Payment } from '../api/payments';
 import { EmptyState } from '../components/EmptyState';
 import { ErrorBanner } from '../components/ErrorBanner';
+import { PaymentTimeline } from '../components/PaymentTimeline';
 import { TableSkeleton } from '../components/TableSkeleton';
 
 const STORAGE_KEY = 'spm_recent_payment_ids';
+const FINAL_STATES = new Set(['SUCCEEDED', 'FAILED', 'MANUAL_REVIEW']);
 
 function loadRecentIds(): string[] {
   try {
@@ -81,6 +83,15 @@ export default function Payments() {
     queryKey: ['payment', selectedId],
     queryFn: () => getPayment(selectedId!),
     enabled: Boolean(selectedId),
+  });
+
+  // История обновляется, пока платёж не дошёл до финального статуса.
+  const { data: timeline, isError: isTimelineError } = useQuery({
+    queryKey: ['payment-timeline', selectedId],
+    queryFn: () => getPaymentTimeline(selectedId!),
+    enabled: Boolean(selectedId),
+    refetchInterval: (query) =>
+      FINAL_STATES.has(query.state.data?.payment.State ?? '') ? false : 2_000,
   });
 
   const createMutation = useMutation({
@@ -271,6 +282,13 @@ export default function Payments() {
                 </dd>
               </div>
             </dl>
+          )}
+
+          {selectedPayment && timeline && <PaymentTimeline data={timeline} />}
+          {selectedPayment && isTimelineError && (
+            <p className="mt-6 border-t border-zinc-100 pt-5 text-sm text-zinc-500">
+              История платежа недоступна.
+            </p>
           )}
         </div>
       )}
