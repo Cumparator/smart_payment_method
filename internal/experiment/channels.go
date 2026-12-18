@@ -18,18 +18,19 @@ const (
 // и таймаутами; половина таймаутов всё же списывает деньги. Если seed-данные в
 // миграции поменяются, обновить и здесь.
 func DefaultChannels() []ChannelSpec {
-	mk := func(id string, fixed int64, percent float64, latency time.Duration, success, errRate float64) ChannelSpec {
+	mk := func(id string, fixed int64, percent float64, latency time.Duration, success, errRate, rps float64) ChannelSpec {
 		rest := math.Round((1-success-errRate)/2*1e4) / 1e4
 		return ChannelSpec{
 			ID: id, Fixed: fixed, Percent: percent,
 			Latency: Dur(latency), Jitter: Dur(latency * 3 / 10),
 			DeclineRate: rest, ErrorRate: errRate, TimeoutRate: rest, TimeoutChargeRate: 0.5,
+			RPSLimit: rps,
 		}
 	}
 	return []ChannelSpec{
-		mk(ChCheapSlow, 3, 0.002, 1200*time.Millisecond, 0.86, 0.06),
-		mk(ChFastExpensive, 12, 0.010, 250*time.Millisecond, 0.97, 0.01),
-		mk(ChBalanced, 6, 0.005, 500*time.Millisecond, 0.92, 0.03),
-		mk(ChNightOnly, 4, 0.003, 700*time.Millisecond, 0.78, 0.12),
+		mk(ChCheapSlow, 3, 0.002, 1200*time.Millisecond, 0.86, 0.06, 50),
+		mk(ChFastExpensive, 12, 0.010, 250*time.Millisecond, 0.97, 0.01, 200),
+		mk(ChBalanced, 6, 0.005, 500*time.Millisecond, 0.92, 0.03, 100),
+		mk(ChNightOnly, 4, 0.003, 700*time.Millisecond, 0.78, 0.12, 80),
 	}
 }
