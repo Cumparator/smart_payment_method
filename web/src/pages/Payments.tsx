@@ -29,15 +29,15 @@ function saveRecentIds(ids: string[]) {
 function getStateBadge(state: string) {
   const s = state.toUpperCase();
   if (s === 'SUCCEEDED' || s === 'APPROVED') {
-    return 'bg-green-100 text-green-800';
+    return 'bg-emerald-50 text-emerald-700 ring-1 ring-inset ring-emerald-600/20';
   }
   if (s === 'FAILED' || s === 'DECLINED' || s === 'CANCELLED') {
-    return 'bg-red-100 text-red-800';
+    return 'bg-rose-50 text-rose-700 ring-1 ring-inset ring-rose-600/20';
   }
   if (s === 'MANUAL_REVIEW' || s === 'UNKNOWN') {
-    return 'bg-amber-100 text-amber-800';
+    return 'bg-amber-50 text-amber-700 ring-1 ring-inset ring-amber-600/20';
   }
-  return 'bg-slate-100 text-slate-800';
+  return 'bg-zinc-100 text-zinc-700 ring-1 ring-inset ring-zinc-500/20';
 }
 
 function formatAmount(amount: number, currency: string) {
@@ -59,13 +59,7 @@ export default function Payments() {
     });
   };
 
-  const {
-    data: payments,
-    isLoading,
-    isError,
-    error,
-    refetch,
-  } = useQuery({
+  const { data: payments, isLoading, isError, error, refetch } = useQuery({
     queryKey: ['payments', recentIds],
     queryFn: async () => {
       if (recentIds.length === 0) return [] as Payment[];
@@ -95,8 +89,10 @@ export default function Payments() {
       if (!Number.isInteger(parsedAmount) || parsedAmount <= 0) {
         throw new Error('Сумма должна быть положительным целым числом (в копейках)');
       }
-      const key = crypto.randomUUID();
-      return createPayment({ amount: parsedAmount, currency: currency.trim() || 'RUB' }, key);
+      return createPayment(
+        { amount: parsedAmount, currency: currency.trim() || 'RUB' },
+        crypto.randomUUID(),
+      );
     },
     onSuccess: (created) => {
       addRecentId(created.ID);
@@ -119,14 +115,19 @@ export default function Payments() {
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <h2 className="text-2xl font-bold">Платежи</h2>
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <h2 className="text-xl font-semibold tracking-tight text-zinc-900">Платежи</h2>
+          <p className="mt-1 text-sm text-zinc-500">
+            Создание тестовых операций и просмотр статуса по UUID
+          </p>
+        </div>
         <button
           type="button"
           onClick={() => refetch()}
-          className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-700 hover:bg-slate-50"
+          className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-sm font-medium text-zinc-700 transition-colors hover:bg-zinc-50"
         >
-          <RefreshCw className="h-4 w-4" />
+          <RefreshCw className="h-3.5 w-3.5" />
           Обновить
         </button>
       </div>
@@ -137,9 +138,11 @@ export default function Payments() {
             e.preventDefault();
             createMutation.mutate();
           }}
-          className="rounded-lg border border-slate-200 bg-white p-4 shadow-sm"
+          className="rounded-xl border border-zinc-200/80 bg-white p-5"
         >
-          <h3 className="mb-3 text-sm font-semibold text-slate-800">Создать тестовый платёж</h3>
+          <h3 className="mb-3 text-xs font-semibold uppercase tracking-wider text-zinc-500">
+            Новый тестовый платёж
+          </h3>
           <div className="flex flex-wrap gap-2">
             <input
               type="number"
@@ -148,19 +151,19 @@ export default function Payments() {
               value={amount}
               onChange={(e) => setAmount(e.target.value)}
               placeholder="Сумма в копейках"
-              className="w-40 rounded-md border border-slate-300 px-3 py-1.5 text-sm"
+              className="w-40 rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 font-mono text-sm text-zinc-900 focus:border-zinc-400 focus:bg-white focus:outline-none"
             />
             <input
               type="text"
               value={currency}
               onChange={(e) => setCurrency(e.target.value)}
               placeholder="RUB"
-              className="w-24 rounded-md border border-slate-300 px-3 py-1.5 text-sm uppercase"
+              className="w-20 rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 font-mono text-sm uppercase text-zinc-900 focus:border-zinc-400 focus:bg-white focus:outline-none"
             />
             <button
               type="submit"
               disabled={createMutation.isPending}
-              className="inline-flex items-center gap-1.5 rounded-md bg-slate-900 px-3.5 py-1.5 text-sm font-medium text-white hover:bg-slate-800 disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-zinc-900 px-3.5 py-1.5 text-sm font-medium text-white transition-colors hover:bg-zinc-800 disabled:opacity-50"
             >
               <Plus className="h-4 w-4" />
               {createMutation.isPending ? 'Создание...' : 'Создать'}
@@ -170,22 +173,24 @@ export default function Payments() {
 
         <form
           onSubmit={handleSearch}
-          className="rounded-lg border border-slate-200 bg-white p-4 shadow-sm"
+          className="rounded-xl border border-zinc-200/80 bg-white p-5"
         >
-          <h3 className="mb-3 text-sm font-semibold text-slate-800">Найти платёж по ID</h3>
+          <h3 className="mb-3 text-xs font-semibold uppercase tracking-wider text-zinc-500">
+            Поиск по ID
+          </h3>
           <div className="flex gap-2">
             <input
               type="text"
               value={searchId}
               onChange={(e) => setSearchId(e.target.value)}
               placeholder="Вставьте UUID платежа"
-              className="flex-1 rounded-md border border-slate-300 px-3 py-1.5 font-mono text-sm"
+              className="flex-1 rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 font-mono text-sm text-zinc-900 focus:border-zinc-400 focus:bg-white focus:outline-none"
             />
             <button
               type="submit"
-              className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3.5 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-50"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3.5 py-1.5 text-sm font-medium text-zinc-700 transition-colors hover:bg-zinc-50"
             >
-              <Search className="h-4 w-4" />
+              <Search className="h-3.5 w-3.5" />
               Открыть
             </button>
           </div>
@@ -193,13 +198,13 @@ export default function Payments() {
       </div>
 
       {selectedId && (
-        <div className="rounded-lg border border-slate-200 bg-white p-5 shadow-sm">
+        <div className="rounded-xl border border-zinc-200/80 bg-white p-6">
           <div className="mb-4 flex items-center justify-between">
-            <h3 className="text-lg font-semibold">Карточка платежа</h3>
+            <h3 className="text-sm font-semibold text-zinc-900">Карточка платежа</h3>
             <button
               type="button"
               onClick={() => setSelectedId(null)}
-              className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+              className="rounded-lg p-1 text-zinc-400 transition-colors hover:bg-zinc-100 hover:text-zinc-700"
             >
               <X className="h-4 w-4" />
             </button>
@@ -216,43 +221,53 @@ export default function Payments() {
           )}
 
           {selectedPayment && (
-            <dl className="grid grid-cols-1 gap-3 text-sm sm:grid-cols-2 lg:grid-cols-4">
+            <dl className="grid grid-cols-1 gap-4 text-sm sm:grid-cols-2 lg:grid-cols-4">
               <div>
-                <dt className="text-slate-500">ID платежа</dt>
-                <dd className="break-all font-mono text-slate-900">{selectedPayment.ID}</dd>
-              </div>
-              <div>
-                <dt className="text-slate-500">Сумма</dt>
-                <dd className="font-medium text-slate-900">
-                  {formatAmount(selectedPayment.Amount, selectedPayment.Currency)} ({selectedPayment.Amount} коп)
+                <dt className="text-xs font-medium text-zinc-500">ID платежа</dt>
+                <dd className="mt-1 break-all font-mono text-xs text-zinc-900">
+                  {selectedPayment.ID}
                 </dd>
               </div>
               <div>
-                <dt className="text-slate-500">Статус</dt>
-                <dd>
-                  <span className={`inline-block rounded px-2 py-0.5 text-xs font-medium ${getStateBadge(selectedPayment.State)}`}>
+                <dt className="text-xs font-medium text-zinc-500">Сумма</dt>
+                <dd className="mt-1 font-mono font-medium text-zinc-900">
+                  {formatAmount(selectedPayment.Amount, selectedPayment.Currency)}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-xs font-medium text-zinc-500">Статус</dt>
+                <dd className="mt-1">
+                  <span
+                    className={`inline-block rounded-full px-2.5 py-0.5 text-xs font-medium ${getStateBadge(selectedPayment.State)}`}
+                  >
                     {selectedPayment.State}
                   </span>
                 </dd>
               </div>
               <div>
-                <dt className="text-slate-500">Попыток</dt>
-                <dd className="font-mono text-slate-900">{selectedPayment.AttemptsCount}</dd>
+                <dt className="text-xs font-medium text-zinc-500">Попыток</dt>
+                <dd className="mt-1 font-mono text-zinc-900">{selectedPayment.AttemptsCount}</dd>
               </div>
               <div className="sm:col-span-2">
-                <dt className="text-slate-500">Idempotency-Key</dt>
-                <dd className="break-all font-mono text-slate-700">{selectedPayment.IdempotencyKey}</dd>
-              </div>
-              <div>
-                <dt className="text-slate-500">Создан</dt>
-                <dd className="text-slate-700">
-                  {selectedPayment.CreatedAt ? new Date(selectedPayment.CreatedAt).toLocaleString() : '—'}
+                <dt className="text-xs font-medium text-zinc-500">Idempotency-Key</dt>
+                <dd className="mt-1 break-all font-mono text-xs text-zinc-600">
+                  {selectedPayment.IdempotencyKey}
                 </dd>
               </div>
               <div>
-                <dt className="text-slate-500">Обновлён</dt>
-                <dd className="text-slate-700">
-                  {selectedPayment.UpdatedAt ? new Date(selectedPayment.UpdatedAt).toLocaleString() : '—'}
+                <dt className="text-xs font-medium text-zinc-500">Создан</dt>
+                <dd className="mt-1 text-zinc-700">
+                  {selectedPayment.CreatedAt
+                    ? new Date(selectedPayment.CreatedAt).toLocaleString()
+                    : '—'}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-xs font-medium text-zinc-500">Обновлён</dt>
+                <dd className="mt-1 text-zinc-700">
+                  {selectedPayment.UpdatedAt
+                    ? new Date(selectedPayment.UpdatedAt).toLocaleString()
+                    : '—'}
                 </dd>
               </div>
             </dl>
@@ -278,33 +293,39 @@ export default function Payments() {
       )}
 
       {!isLoading && !isError && payments && payments.length > 0 && (
-        <div className="overflow-hidden rounded-lg border border-slate-200 bg-white shadow-sm">
+        <div className="overflow-hidden rounded-xl border border-zinc-200/80 bg-white">
           <table className="w-full text-left text-sm">
-            <thead className="border-b bg-slate-50 text-slate-600">
+            <thead className="border-b border-zinc-200/80 bg-zinc-50/80 text-xs font-medium uppercase tracking-wider text-zinc-500">
               <tr>
-                <th className="p-4">ID платежа</th>
-                <th className="p-4">Сумма</th>
-                <th className="p-4">Статус</th>
-                <th className="p-4">Попыток</th>
-                <th className="p-4">Создан</th>
+                <th className="px-5 py-3">ID платежа</th>
+                <th className="px-5 py-3">Сумма</th>
+                <th className="px-5 py-3">Статус</th>
+                <th className="px-5 py-3">Попыток</th>
+                <th className="px-5 py-3">Создан</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-100">
+            <tbody className="divide-y divide-zinc-100">
               {payments.map((p) => (
                 <tr
                   key={p.ID}
                   onClick={() => setSelectedId(p.ID)}
-                  className={`cursor-pointer hover:bg-slate-50 ${selectedId === p.ID ? 'bg-slate-50' : ''}`}
+                  className={`cursor-pointer transition-colors hover:bg-zinc-50 ${
+                    selectedId === p.ID ? 'bg-zinc-50' : ''
+                  }`}
                 >
-                  <td className="p-4 font-mono text-xs">{p.ID}</td>
-                  <td className="p-4">{formatAmount(p.Amount, p.Currency)}</td>
-                  <td className="p-4">
-                    <span className={`rounded px-2 py-1 text-xs font-medium ${getStateBadge(p.State)}`}>
+                  <td className="px-5 py-3.5 font-mono text-xs text-zinc-700">{p.ID}</td>
+                  <td className="px-5 py-3.5 font-mono font-medium text-zinc-900">
+                    {formatAmount(p.Amount, p.Currency)}
+                  </td>
+                  <td className="px-5 py-3.5">
+                    <span
+                      className={`inline-block rounded-full px-2.5 py-0.5 text-xs font-medium ${getStateBadge(p.State)}`}
+                    >
                       {p.State}
                     </span>
                   </td>
-                  <td className="p-4 font-mono">{p.AttemptsCount}</td>
-                  <td className="p-4 text-slate-500">
+                  <td className="px-5 py-3.5 font-mono text-zinc-700">{p.AttemptsCount}</td>
+                  <td className="px-5 py-3.5 text-zinc-500">
                     {p.CreatedAt ? new Date(p.CreatedAt).toLocaleString() : '—'}
                   </td>
                 </tr>
