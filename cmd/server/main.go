@@ -117,6 +117,7 @@ func run(ctx context.Context, cfg config.Config, listener net.Listener, log *slo
 	})
 	mux.HandleFunc("POST /payments", h.CreatePayment)
 	mux.HandleFunc("GET /payments/{id}", h.GetPayment)
+	mux.HandleFunc("GET /payments/{id}/timeline", h.GetPaymentTimeline)
 	mux.HandleFunc("GET /channels", h.ListChannels)
 
 	server := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}

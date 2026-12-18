@@ -13,6 +13,7 @@ import (
 
 type fakeBackend struct {
 	channels []store.ChannelOverview
+	timeline store.PaymentTimeline
 	err      error
 }
 
@@ -26,6 +27,10 @@ func (f fakeBackend) GetPayment(context.Context, string) (payment.Payment, error
 
 func (f fakeBackend) ListChannelOverview(context.Context) ([]store.ChannelOverview, error) {
 	return f.channels, f.err
+}
+
+func (f fakeBackend) GetPaymentTimeline(context.Context, string) (store.PaymentTimeline, error) {
+	return f.timeline, f.err
 }
 
 func TestListChannels(t *testing.T) {

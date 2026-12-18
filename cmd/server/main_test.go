@@ -75,6 +75,23 @@ func TestRunProcessesPayments(t *testing.T) {
 		time.Sleep(100 * time.Millisecond)
 	}
 
+	req, _ = http.NewRequest(http.MethodGet, base+"/payments/"+created.ID+"/timeline", nil)
+	var tl struct {
+		Timeline []struct {
+			Type        string `json:"type"`
+			Strategy    string `json:"strategy"`
+			Explanation string `json:"explanation"`
+		} `json:"timeline"`
+	}
+	getJSON(t, req, &tl)
+	decided := false
+	for _, e := range tl.Timeline {
+		decided = decided || e.Type == "decision" && e.Strategy == strategy.NameExpectedCost && e.Explanation != ""
+	}
+	if !decided {
+		t.Fatalf("timeline has no explained routing decision: %+v", tl.Timeline)
+	}
+
 	cancel()
 	select {
 	case err := <-done:
