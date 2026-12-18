@@ -38,7 +38,7 @@ func main() {
 	strategies := []strategy.Strategy{
 		strategy.Cheapest{},
 		// Параметры ExpectedCost стартовые, не подобранные.
-		strategy.ExpectedCost{FailurePenalty: 5_000, SecondCost: 50, LoadThreshold: 0.7, LoadPenalty: 1_000},
+		strategy.DefaultExpectedCost,
 	}
 
 	fmt.Printf("Сценарий %s: %d платежей, %d каналов, %s; seed прогона: %d\n\n",

@@ -6,6 +6,8 @@ import (
 	"os"
 	"strconv"
 	"time"
+
+	"github.com/Cumparator/smart_payment_method/internal/strategy"
 )
 
 // Config — настройки сервиса.
@@ -16,6 +18,8 @@ type Config struct {
 	ReconcilerInterval  time.Duration
 	StaleAttemptAfter   time.Duration
 	ReconcilerBatchSize int
+	// Strategy — активная стратегия выбора канала: cheapest или expected_cost.
+	Strategy string
 }
 
 // Load читает конфигурацию из переменных окружения.
@@ -40,12 +44,16 @@ func Load() (Config, error) {
 		ReconcilerInterval:  reconcilerInterval,
 		StaleAttemptAfter:   staleAttemptAfter,
 		ReconcilerBatchSize: reconcilerBatchSize,
+		Strategy:            getenv("SPM_STRATEGY", strategy.NameExpectedCost),
 	}
 	if c.Addr == "" {
 		return c, fmt.Errorf("SPM_ADDR не может быть пустым")
 	}
 	if c.Database == "" {
 		return c, fmt.Errorf("SPM_DATABASE_URL не может быть пустым")
+	}
+	if _, err := strategy.ByName(c.Strategy); err != nil {
+		return c, fmt.Errorf("SPM_STRATEGY: %w", err)
 	}
 	return c, nil
 }

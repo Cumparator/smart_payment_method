@@ -33,3 +33,32 @@ func TestLoadRejectsInvalidReconcilerSettings(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadDefaultStrategy(t *testing.T) {
+	t.Setenv("SPM_STRATEGY", "")
+	c, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Strategy != "expected_cost" {
+		t.Fatalf("стратегия по умолчанию %q", c.Strategy)
+	}
+}
+
+func TestLoadStrategyFromEnv(t *testing.T) {
+	t.Setenv("SPM_STRATEGY", "cheapest")
+	c, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Strategy != "cheapest" {
+		t.Fatalf("стратегия %q", c.Strategy)
+	}
+}
+
+func TestLoadUnknownStrategy(t *testing.T) {
+	t.Setenv("SPM_STRATEGY", "random")
+	if _, err := Load(); err == nil {
+		t.Fatal("ожидалась ошибка для неизвестной стратегии")
+	}
+}
