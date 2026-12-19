@@ -14,6 +14,7 @@ type Backend interface {
 	CreatePayment(context.Context, payment.Payment) (payment.Payment, bool, error)
 	GetPayment(context.Context, string) (payment.Payment, error)
 	ListChannelOverview(context.Context) ([]store.ChannelOverview, error)
+	GetPaymentTimeline(context.Context, string) (store.PaymentTimeline, error)
 }
 
 type Handler struct {

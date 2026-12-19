@@ -50,6 +50,10 @@ type ChannelSpec struct {
 	TimeoutRate       float64 `json:"timeout_rate"`
 	TimeoutChargeRate float64 `json:"timeout_charge_rate"`
 
+	// RPSLimit — сколько запросов в секунду канал выдерживает; 0 — без лимита.
+	// В имитатор не передаётся, по нему считается метрика перегрузок.
+	RPSLimit float64 `json:"rps_limit,omitempty"`
+
 	Drift   []DriftSpec  `json:"drift,omitempty"`
 	Outages []OutageSpec `json:"outages,omitempty"`
 }
