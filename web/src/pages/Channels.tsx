@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { AlertCircle, AlertTriangle, CheckCircle, RotateCcw, ZapOff } from 'lucide-react';
+import { AlertCircle, AlertTriangle, CheckCircle, RefreshCw, RotateCcw, ZapOff } from 'lucide-react';
 import { toast } from 'sonner';
 import { listChannels, setChannelCrash, type ChannelOverview } from '../api/channels';
 import { EmptyState } from '../components/EmptyState';
@@ -10,28 +10,25 @@ function getStatusMeta(status: string, enabled: boolean) {
   const s = status.toUpperCase();
   if (!enabled || s === 'OPEN' || s === 'DOWN') {
     return {
-      label: !enabled ? 'DISABLED' : `${s} (Авария)`,
-      badgeClass: 'bg-red-50 text-red-700 border-red-200',
-      dotClass: 'bg-red-500',
+      label: !enabled ? 'DISABLED' : `${s} · Авария`,
+      badgeClass: 'bg-rose-50 text-rose-700 ring-1 ring-inset ring-rose-600/20',
+      dotClass: 'bg-rose-500 ring-4 ring-rose-500/15',
       icon: AlertCircle,
-      isDown: true,
     };
   }
   if (s === 'HALF_OPEN' || s === 'DEGRADED') {
     return {
-      label: `${s} (Восстановление)`,
-      badgeClass: 'bg-amber-50 text-amber-700 border-amber-200',
-      dotClass: 'bg-amber-500',
+      label: `${s} · Восстановление`,
+      badgeClass: 'bg-amber-50 text-amber-700 ring-1 ring-inset ring-amber-600/20',
+      dotClass: 'bg-amber-500 ring-4 ring-amber-500/15',
       icon: AlertTriangle,
-      isDown: false,
     };
   }
   return {
-    label: `${s || 'CLOSED'} (Здоров)`,
-    badgeClass: 'bg-green-50 text-green-700 border-green-200',
-    dotClass: 'bg-green-500',
+    label: `${s || 'CLOSED'} · Здоров`,
+    badgeClass: 'bg-emerald-50 text-emerald-700 ring-1 ring-inset ring-emerald-600/20',
+    dotClass: 'bg-emerald-500 ring-4 ring-emerald-500/15',
     icon: CheckCircle,
-    isDown: false,
   };
 }
 
@@ -41,22 +38,14 @@ function formatLoadPercent(load: number) {
 }
 
 function formatLatency(latencyMs: number) {
-  if (latencyMs >= 1000) {
-    return `${(latencyMs / 1000).toFixed(2)} с`;
-  }
+  if (latencyMs >= 1000) return `${(latencyMs / 1000).toFixed(2)} с`;
   return `${latencyMs} мс`;
 }
 
 export default function Channels() {
   const queryClient = useQueryClient();
 
-  const {
-    data: channels,
-    isLoading,
-    isError,
-    error,
-    refetch,
-  } = useQuery({
+  const { data: channels, isLoading, isError, error, refetch } = useQuery({
     queryKey: ['channels'],
     queryFn: listChannels,
     refetchInterval: 5_000,
@@ -78,14 +67,22 @@ export default function Channels() {
   });
 
   return (
-    <div>
-      <div className="mb-6 flex items-center justify-between">
-        <h2 className="text-2xl font-bold">Состояние каналов (Circuit Breaker)</h2>
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <h2 className="text-xl font-semibold tracking-tight text-zinc-900">
+            Состояние каналов
+          </h2>
+          <p className="mt-1 text-sm text-zinc-500">
+            Мониторинг Circuit Breaker, текущей нагрузки и задержек
+          </p>
+        </div>
         <button
           type="button"
           onClick={() => refetch()}
-          className="rounded-md border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-700 hover:bg-slate-50"
+          className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-sm font-medium text-zinc-700 transition-colors hover:bg-zinc-50"
         >
+          <RefreshCw className="h-3.5 w-3.5" />
           Обновить
         </button>
       </div>
@@ -119,67 +116,69 @@ export default function Channels() {
             return (
               <div
                 key={ch.id}
-                className="rounded-lg border border-slate-200 bg-white p-6 shadow-sm"
+                className="rounded-xl border border-zinc-200/80 bg-white p-6 transition-colors hover:border-zinc-300"
               >
-                <div className="mb-4 flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2.5">
-                    <span className={`h-3 w-3 rounded-full ${meta.dotClass}`} />
+                <div className="mb-5 flex items-start justify-between gap-3">
+                  <div className="flex items-center gap-3">
+                    <span className={`h-2.5 w-2.5 rounded-full ${meta.dotClass}`} />
                     <div>
-                      <h3 className="text-lg font-semibold leading-tight">{ch.name}</h3>
-                      <p className="font-mono text-xs text-slate-500">{ch.id}</p>
+                      <h3 className="text-base font-semibold leading-tight text-zinc-900">
+                        {ch.name}
+                      </h3>
+                      <p className="mt-0.5 font-mono text-xs text-zinc-400">{ch.id}</p>
                     </div>
                   </div>
                   <span
-                    className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium ${meta.badgeClass}`}
+                    className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-medium ${meta.badgeClass}`}
                   >
                     <StatusIcon className="h-3.5 w-3.5" />
                     {meta.label}
                   </span>
                 </div>
 
-                <div className="mb-3">
-                  <div className="mb-1 flex justify-between text-sm">
-                    <span className="text-slate-600">Текущая загрузка</span>
-                    <span className="font-mono font-medium">{loadPct}%</span>
+                <div className="mb-4 space-y-1.5">
+                  <div className="flex justify-between text-xs">
+                    <span className="font-medium text-zinc-500">Загрузка канала</span>
+                    <span className="font-mono font-medium text-zinc-900">{loadPct}%</span>
                   </div>
-                  <div className="h-2 w-full overflow-hidden rounded-full bg-slate-100">
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-100">
                     <div
-                      className={`h-full rounded-full transition-all ${
+                      className={`h-full rounded-full transition-all duration-300 ${
                         loadPct >= 80
-                          ? 'bg-red-500'
+                          ? 'bg-rose-500'
                           : loadPct >= 50
                             ? 'bg-amber-500'
-                            : 'bg-green-500'
+                            : 'bg-emerald-500'
                       }`}
                       style={{ width: `${loadPct}%` }}
                     />
                   </div>
                 </div>
 
-                <p className="mb-5 text-sm text-slate-600">
-                  Задержка:{' '}
-                  <span className="font-mono font-medium text-slate-900">
+                <div className="mb-5 flex items-center justify-between rounded-lg bg-zinc-50 px-3 py-2 text-xs">
+                  <span className="text-zinc-500">Средняя задержка</span>
+                  <span className="font-mono font-medium text-zinc-900">
                     {formatLatency(ch.latency_ms)}
                   </span>
-                </p>
+                </div>
 
                 <div className="flex gap-2">
                   <button
                     type="button"
                     disabled={isPending}
                     onClick={() => crashMutation.mutate({ id: ch.id, down: true })}
-                    className="inline-flex items-center gap-1.5 rounded border border-red-200 bg-red-50 px-3.5 py-2 text-sm font-medium text-red-700 hover:bg-red-100 disabled:opacity-50"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50/70 px-3.5 py-1.5 text-sm font-medium text-rose-700 transition-colors hover:bg-rose-100 disabled:opacity-50"
                   >
-                    <ZapOff className="h-4 w-4" />
+                    <ZapOff className="h-3.5 w-3.5" />
                     {isPending && crashMutation.variables?.down ? 'Выключаем...' : 'Сломать'}
                   </button>
                   <button
                     type="button"
                     disabled={isPending}
                     onClick={() => crashMutation.mutate({ id: ch.id, down: false })}
-                    className="inline-flex items-center gap-1.5 rounded border border-slate-200 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3.5 py-1.5 text-sm font-medium text-zinc-700 transition-colors hover:bg-zinc-50 disabled:opacity-50"
                   >
-                    <RotateCcw className="h-4 w-4" />
+                    <RotateCcw className="h-3.5 w-3.5" />
                     {isPending && !crashMutation.variables?.down ? 'Восстанавливаем...' : 'Восстановить'}
                   </button>
                 </div>

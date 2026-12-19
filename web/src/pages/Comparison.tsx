@@ -12,10 +12,7 @@ import {
   YAxis,
 } from 'recharts';
 import { toast } from 'sonner';
-import {
-  runExperiment,
-  type ExperimentResult,
-} from '../api/experiments';
+import { runExperiment, type ExperimentResult } from '../api/experiments';
 import { ChartSkeleton } from '../components/ChartSkeleton';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { TableSkeleton } from '../components/TableSkeleton';
@@ -67,14 +64,16 @@ export default function Comparison() {
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-3">
+      <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h2 className="text-2xl font-bold">Сравнение стратегий</h2>
-          {isDemo && (
-            <p className="mt-0.5 text-xs text-slate-500">
-              Показаны демонстрационные данные до запуска эксперимента на сервере
-            </p>
-          )}
+          <h2 className="text-xl font-semibold tracking-tight text-zinc-900">
+            Сравнение стратегий
+          </h2>
+          <p className="mt-1 text-sm text-zinc-500">
+            {isDemo
+              ? 'Демонстрационные данные до первого запуска на сервере'
+              : `Результаты последнего запуска (${result.seeds} seeds)`}
+          </p>
         </div>
 
         <div className="flex items-center gap-2">
@@ -84,19 +83,17 @@ export default function Comparison() {
             max={1000}
             value={seeds}
             onChange={(e) => setSeeds(Math.max(1, Number(e.target.value) || 30))}
-            className="w-20 rounded-md border border-slate-300 bg-white px-2.5 py-2 text-sm font-mono"
+            className="w-20 rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 font-mono text-sm text-zinc-900 focus:border-zinc-400 focus:outline-none"
             title="Количество seeds"
           />
           <button
             type="button"
             disabled={runMutation.isPending}
             onClick={() => runMutation.mutate()}
-            className="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-zinc-900 px-3.5 py-1.5 text-sm font-medium text-white transition-colors hover:bg-zinc-800 disabled:opacity-50"
           >
-            <Play className="h-4 w-4" />
-            {runMutation.isPending
-              ? 'Запуск...'
-              : `Запустить эксперимент (${seeds} seeds)`}
+            <Play className="h-3.5 w-3.5" />
+            {runMutation.isPending ? 'Запуск...' : `Запустить (${seeds} seeds)`}
           </button>
         </div>
       </div>
@@ -120,66 +117,82 @@ export default function Comparison() {
         </>
       ) : (
         <>
-          <div className="rounded-lg border border-slate-200 bg-white p-6 shadow-sm">
-            <h3 className="mb-4 text-lg font-semibold">
+          <div className="rounded-xl border border-zinc-200/80 bg-white p-6">
+            <h3 className="mb-4 text-sm font-semibold text-zinc-900">
               Успешность платежей во времени (%)
             </h3>
             <div className="h-72 w-full">
               <ResponsiveContainer width="100%" height="100%">
                 <LineChart data={result.series}>
-                  <CartesianGrid strokeDasharray="3 3" />
-                  <XAxis dataKey="time" />
-                  <YAxis domain={[0, 100]} />
-                  <Tooltip />
-                  <Legend />
+                  <CartesianGrid strokeDasharray="3 3" stroke="#e4e4e7" />
+                  <XAxis dataKey="time" tick={{ fill: '#71717a', fontSize: 12 }} />
+                  <YAxis domain={[0, 100]} tick={{ fill: '#71717a', fontSize: 12 }} />
+                  <Tooltip
+                    contentStyle={{
+                      borderRadius: '0.75rem',
+                      border: '1px solid #e4e4e7',
+                      fontSize: '12px',
+                    }}
+                  />
+                  <Legend wrapperStyle={{ fontSize: '12px' }} />
                   <Line
                     type="monotone"
                     dataKey="cheapest"
-                    stroke="#ef4444"
+                    stroke="#f43f5e"
                     name="Самый дешёвый"
                     strokeWidth={2}
+                    dot={{ r: 3 }}
                   />
                   <Line
                     type="monotone"
                     dataKey="expected_cost"
-                    stroke="#22c55e"
+                    stroke="#10b981"
                     name="Ожидаемая цена"
                     strokeWidth={2}
+                    dot={{ r: 3 }}
                   />
                 </LineChart>
               </ResponsiveContainer>
             </div>
           </div>
 
-          <div className="overflow-hidden rounded-lg border border-slate-200 bg-white shadow-sm">
-            <div className="border-b bg-slate-50 px-4 py-3">
-              <h3 className="text-sm font-semibold text-slate-800">
+          <div className="overflow-hidden rounded-xl border border-zinc-200/80 bg-white">
+            <div className="border-b border-zinc-200/80 bg-zinc-50/80 px-5 py-3">
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-500">
                 Сводные метрики ({result.seeds} seeds)
               </h3>
             </div>
             <table className="w-full text-left text-sm">
-              <thead className="border-b bg-slate-50 text-slate-600">
+              <thead className="border-b border-zinc-200/80 bg-zinc-50/50 text-xs font-medium uppercase tracking-wider text-zinc-500">
                 <tr>
-                  <th className="p-4">Стратегия</th>
-                  <th className="p-4">Успешность</th>
-                  <th className="p-4">Средняя комиссия</th>
-                  <th className="p-4">Средняя задержка</th>
-                  <th className="p-4">Доля таймаутов</th>
+                  <th className="px-5 py-3">Стратегия</th>
+                  <th className="px-5 py-3">Успешность</th>
+                  <th className="px-5 py-3">Средняя комиссия</th>
+                  <th className="px-5 py-3">Средняя задержка</th>
+                  <th className="px-5 py-3">Доля таймаутов</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-100">
+              <tbody className="divide-y divide-zinc-100">
                 {result.metrics.map((m) => (
-                  <tr key={m.strategy} className="hover:bg-slate-50">
-                    <td className="p-4 font-medium text-slate-900">
+                  <tr key={m.strategy} className="transition-colors hover:bg-zinc-50">
+                    <td className="px-5 py-3.5 font-medium text-zinc-900">
                       {m.label}
-                      <span className="ml-2 font-mono text-xs text-slate-400">
+                      <span className="ml-2 font-mono text-xs font-normal text-zinc-400">
                         {m.strategy}
                       </span>
                     </td>
-                    <td className="p-4 font-mono">{m.success_rate.toFixed(1)}%</td>
-                    <td className="p-4 font-mono">{m.avg_fee_cents} коп</td>
-                    <td className="p-4 font-mono">{m.avg_latency_ms} мс</td>
-                    <td className="p-4 font-mono">{m.timeout_rate.toFixed(1)}%</td>
+                    <td className="px-5 py-3.5 font-mono text-zinc-900">
+                      {m.success_rate.toFixed(1)}%
+                    </td>
+                    <td className="px-5 py-3.5 font-mono text-zinc-700">
+                      {m.avg_fee_cents} коп
+                    </td>
+                    <td className="px-5 py-3.5 font-mono text-zinc-700">
+                      {m.avg_latency_ms} мс
+                    </td>
+                    <td className="px-5 py-3.5 font-mono text-zinc-700">
+                      {m.timeout_rate.toFixed(1)}%
+                    </td>
                   </tr>
                 ))}
               </tbody>
