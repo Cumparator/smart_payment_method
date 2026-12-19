@@ -15,5 +15,27 @@ services:
       timeout: 3s
       retries: 10
 
+  server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment:
+      SPM_ADDR: ":8080"
+      SPM_DATABASE_URL: "postgres://spm:spm@postgres:5432/spm?sslmode=disable"
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  web:
+    build:
+      context: ./web
+      dockerfile: Dockerfile
+    ports:
+      - "5173:80"
+    depends_on:
+      - server
+
 volumes:
   pgdata:
