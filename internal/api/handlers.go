@@ -6,6 +6,7 @@ import (
 	"net/http"
 
 	"github.com/Cumparator/smart_payment_method/internal/payment"
+	"github.com/Cumparator/smart_payment_method/internal/simulator"
 	"github.com/Cumparator/smart_payment_method/internal/store"
 )
 
@@ -16,10 +17,15 @@ type Backend interface {
 }
 
 type Handler struct {
-	Store Backend
+	Store    Backend
+	SimChans map[string]*simulator.Channel
 }
 
 func New(s Backend) *Handler { return &Handler{Store: s} }
+
+func (h *Handler) SetSimulators(chans map[string]*simulator.Channel) {
+	h.SimChans = chans
+}
 
 type createReq struct {
 	Amount   int64  `json:"amount"`
@@ -81,6 +87,30 @@ func (h *Handler) ListChannels(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewEncoder(w).Encode(channels); err != nil {
 		http.Error(w, "could not encode channels", http.StatusInternalServerError)
 	}
+}
+
+type crashReq struct {
+	Down bool `json:"down"`
+}
+
+func (h *Handler) SetChannelCrash(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	ch, ok := h.SimChans[id]
+	if !ok {
+		http.Error(w, "channel not found", http.StatusNotFound)
+		return
+	}
+	var req crashReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "bad body", http.StatusBadRequest)
+		return
+	}
+	ch.SetDown(req.Down)
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{
+		"id":   id,
+		"down": ch.IsDown(),
+	})
 }
 
 // helpers
