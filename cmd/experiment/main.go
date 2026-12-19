@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/Cumparator/smart_payment_method/internal/experiment"
-	"github.com/Cumparator/smart_payment_method/internal/payment"
 	"github.com/Cumparator/smart_payment_method/internal/strategy"
 )
 
@@ -38,7 +37,7 @@ func main() {
 	strategies := []strategy.Strategy{
 		strategy.Cheapest{},
 		// Параметры ExpectedCost стартовые, не подобранные.
-		strategy.ExpectedCost{FailurePenalty: 5_000, SecondCost: 50, LoadThreshold: 0.7, LoadPenalty: 1_000},
+		strategy.DefaultExpectedCost,
 	}
 
 	fmt.Printf("Сценарий %s: %d платежей, %d каналов, %s; seed прогона: %d\n\n",
@@ -47,15 +46,19 @@ func main() {
 	ctx := context.Background()
 	results := make([]experiment.Result, len(strategies))
 	tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "Стратегия\tУспешно\tНе прошло\tПопыток")
+	fmt.Fprintln(tw, "Стратегия\tУспех\tКомиссия\tДлительность ср / p95\tПопыток\tСверка\tПерегрузки\tВозврат после аварии\tДвойные списания")
+	broken := false
 	for i, s := range strategies {
 		res, err := experiment.Run(ctx, sc, s, *seed)
 		if err != nil {
 			log.Fatalf("%s: %v", s.Name(), err)
 		}
 		results[i] = res
-		succeeded, failed, attempts := totals(res)
-		fmt.Fprintf(tw, "%s\t%d\t%d\t%d\n", s.Name(), succeeded, failed, attempts)
+		m := experiment.Compute(sc, res)
+		fmt.Fprintf(tw, "%s\t%.2f%%\t%.3f%%\t%.2f / %.2f с\t%.3f\t%.2f%%\t%d\t%s\t%d\n",
+			s.Name(), 100*m.SuccessRate, 100*m.FeeShare, m.LatencyMean, m.LatencyP95,
+			m.AttemptsMean, 100*m.ReconcileShare, m.Overloads, recoveryText(m), m.DoubleCharges)
+		broken = broken || m.DoubleCharges != 0 || m.ChargedNotSucceeded != 0
 	}
 	if err := tw.Flush(); err != nil {
 		log.Fatal(err)
@@ -66,17 +69,23 @@ func main() {
 	if ag.Different != 0 {
 		log.Fatal("каналы отвечают по-разному: сравнение стратегий некорректно")
 	}
+	if broken {
+		log.Fatal("нарушен учёт списаний: есть двойные списания или списания без успешного платежа")
+	}
 }
 
-// totals считает успешные и неуспешные платежи и все попытки прогона.
-func totals(r experiment.Result) (succeeded, failed, attempts int) {
-	for _, p := range r.Payments {
-		if p.Final == payment.Succeeded {
-			succeeded++
-		} else {
-			failed++
-		}
-		attempts += len(p.Attempts)
+// recoveryText — среднее время возврата трафика на канал после аварии и число
+// аварий, после которых стратегия на канал так и не вернулась.
+func recoveryText(m experiment.Metrics) string {
+	if m.Outages == 0 {
+		return "аварий нет"
 	}
-	return succeeded, failed, attempts
+	s := fmt.Sprintf("%.0f с", m.RecoveryMean)
+	if m.Unrecovered > 0 {
+		s = fmt.Sprintf("не вернулась (%d из %d)", m.Unrecovered, m.Outages)
+		if m.Unrecovered < m.Outages {
+			s = fmt.Sprintf("%.0f с, не вернулась %d из %d", m.RecoveryMean, m.Unrecovered, m.Outages)
+		}
+	}
+	return s
 }

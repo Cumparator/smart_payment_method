@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Cumparator/smart_payment_method/internal/channel"
@@ -31,8 +32,9 @@ type Config struct {
 
 	// Drift — изменение ErrorRate во времени; если задан, ErrorRate не используется.
 	// Start — точка отсчёта, по умолчанию время создания канала по его часам.
-	Drift []DriftPoint
-	Start time.Time
+	Drift    []DriftPoint
+	Start    time.Time
+	Schedule string // "24x7" или "HH:MM-HH:MM" в UTC; пусто = 24x7
 }
 
 func (c Config) validate() error {
@@ -46,6 +48,9 @@ func (c Config) validate() error {
 	}
 	if c.Latency < 0 || c.Jitter < 0 {
 		return fmt.Errorf("simulator %s: отрицательная задержка", c.ID)
+	}
+	if _, err := channel.IsWithinSchedule(c.Schedule, c.Start); err != nil {
+		return fmt.Errorf("simulator %s: %w", c.ID, err)
 	}
 	return validateDrift(c)
 }
@@ -68,6 +73,7 @@ type Channel struct {
 	ledger Ledger
 	clock  clock.Clock
 
+	down     atomic.Bool
 	mu       sync.Mutex
 	declined map[string]bool
 }
@@ -98,6 +104,29 @@ func (c *Channel) Latency() time.Duration { return c.cfg.Latency + c.cfg.Jitter/
 // недоступна; нужна эксперименту для сравнения с «оракулом».
 func (c *Channel) ErrorRateAt(t time.Time) float64 { return c.cfg.errorRateAt(t) }
 
+func (c *Channel) SetDown(down bool) {
+	c.down.Store(down)
+}
+
+func (c *Channel) IsDown() bool {
+	return c.down.Load()
+}
+
+func (c *Channel) InSchedule(now time.Time) bool {
+	available, _ := channel.IsWithinSchedule(c.cfg.Schedule, now)
+	return available
+}
+
+func (c *Channel) CheckAvailable(now time.Time) (bool, string) {
+	if c.down.Load() {
+		return false, "channel forced down"
+	}
+	if !c.InSchedule(now) {
+		return false, "outside schedule utc"
+	}
+	return true, ""
+}
+
 func (c *Channel) Charge(ctx context.Context, key string, amount int64, _ string) (channel.ChargeResult, error) {
 	res, err := c.process(ctx, key, amount)
 	if err != nil {
@@ -121,6 +150,9 @@ func (c *Channel) wait(ctx context.Context, key string) error {
 func (c *Channel) process(ctx context.Context, key string, amount int64) (channel.ChargeResult, error) {
 	if res, ok, err := c.repeat(ctx, key); err != nil || ok {
 		return res, err
+	}
+	if ok, reason := c.CheckAvailable(c.clock.Now()); !ok {
+		return channel.ChargeResult{Outcome: channel.ChannelError, Reason: reason}, nil
 	}
 
 	r := c.roll(key, "outcome")

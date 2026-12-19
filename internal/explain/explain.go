@@ -3,6 +3,7 @@ package explain
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 )
@@ -81,6 +82,7 @@ func reasonText(reason string) string {
 	}
 }
 
+// number округляет до сотых (копейки) и отбрасывает лишние нули: 153.70000000000002 → 153.7.
 func number(value float64) string {
-	return strconv.FormatFloat(value, 'f', -1, 64)
+	return strconv.FormatFloat(math.Round(value*100)/100, 'f', -1, 64)
 }
