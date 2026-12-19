@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"hash/fnv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -49,6 +48,9 @@ func (c Config) validate() error {
 	}
 	if c.Latency < 0 || c.Jitter < 0 {
 		return fmt.Errorf("simulator %s: отрицательная задержка", c.ID)
+	}
+	if _, err := channel.IsWithinSchedule(c.Schedule, c.Start); err != nil {
+		return fmt.Errorf("simulator %s: %w", c.ID, err)
 	}
 	return validateDrift(c)
 }
@@ -111,26 +113,8 @@ func (c *Channel) IsDown() bool {
 }
 
 func (c *Channel) InSchedule(now time.Time) bool {
-	s := strings.TrimSpace(c.cfg.Schedule)
-	if s == "" || strings.EqualFold(s, "24x7") {
-		return true
-	}
-	parts := strings.Split(s, "-")
-	if len(parts) != 2 {
-		return true
-	}
-	start, err1 := time.Parse("15:04", strings.TrimSpace(parts[0]))
-	end, err2 := time.Parse("15:04", strings.TrimSpace(parts[1]))
-	if err1 != nil || err2 != nil {
-		return true
-	}
-	st := start.Hour()*60 + start.Minute()
-	en := end.Hour()*60 + end.Minute()
-	cur := now.UTC().Hour()*60 + now.UTC().Minute()
-	if st < en {
-		return cur >= st && cur < en
-	}
-	return cur >= st || cur < en
+	available, _ := channel.IsWithinSchedule(c.cfg.Schedule, now)
+	return available
 }
 
 func (c *Channel) CheckAvailable(now time.Time) (bool, string) {

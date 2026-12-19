@@ -69,6 +69,23 @@ func (d *DB) GetPayment(ctx context.Context, id string) (payment.Payment, error)
 	return toPayment(row), nil
 }
 
+// ListPayments returns the most recent payments, optionally limited to the reconciliation queue.
+func (d *DB) ListPayments(ctx context.Context, reconciliation bool) ([]payment.Payment, error) {
+	rows, err := d.Pool.Query(ctx, `
+        SELECT id, '', amount, currency, state, attempts_count, next_run_at, created_at, updated_at
+        FROM payments
+        WHERE NOT $1 OR state IN ('RECONCILING', 'MANUAL_REVIEW')
+        ORDER BY updated_at DESC, id DESC
+        LIMIT 100`, reconciliation)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (payment.Payment, error) {
+		p, err := pgx.RowToStructByPos[PaymentRow](row)
+		return toPayment(p), err
+	})
+}
+
 // TransitionStatus updates state if old matches, appends event.
 func (d *DB) TransitionStatus(ctx context.Context, id string, from, to payment.State, reason string) (bool, error) {
 	var ok bool

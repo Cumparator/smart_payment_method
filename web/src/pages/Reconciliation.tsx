@@ -2,23 +2,12 @@ import { useMemo, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { AlertTriangle, Clock, RefreshCw } from 'lucide-react';
 import { toast } from 'sonner';
-import { getPayment, type Payment } from '../api/payments';
+import { getPayment, listPayments } from '../api/payments';
 import { EmptyState } from '../components/EmptyState';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { TableSkeleton } from '../components/TableSkeleton';
 
-const STORAGE_KEY = 'spm_recent_payment_ids';
-
 type FilterMode = 'ALL' | 'RECONCILING' | 'MANUAL_REVIEW';
-
-function loadRecentIds(): string[] {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    return raw ? (JSON.parse(raw) as string[]) : [];
-  } catch {
-    return [];
-  }
-}
 
 function isReconcilingState(state: string) {
   const s = state.toUpperCase();
@@ -42,19 +31,11 @@ function formatNextRun(nextRunAt: string, state: string) {
 export default function Reconciliation() {
   const queryClient = useQueryClient();
   const [filter, setFilter] = useState<FilterMode>('ALL');
-  const [recentIds] = useState<string[]>(loadRecentIds);
   const [refreshingId, setRefreshingId] = useState<string | null>(null);
 
   const { data: payments, isLoading, isError, error, refetch } = useQuery({
-    queryKey: ['reconciliation-payments', recentIds],
-    queryFn: async () => {
-      if (recentIds.length === 0) return [] as Payment[];
-      const results = await Promise.allSettled(recentIds.map((id) => getPayment(id)));
-      return results
-        .filter((r): r is PromiseFulfilledResult<Payment> => r.status === 'fulfilled')
-        .map((r) => r.value)
-        .filter((p) => isReconcilingState(p.State) || isManualReviewState(p.State));
-    },
+    queryKey: ['reconciliation-payments'],
+    queryFn: () => listPayments(true),
     refetchInterval: 5_000,
   });
 

@@ -1,32 +1,14 @@
 import { useState } from 'react';
-import { useMutation, useQuery } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Plus, RefreshCw, Search, X } from 'lucide-react';
 import { toast } from 'sonner';
-import { createPayment, getPayment, getPaymentTimeline, type Payment } from '../api/payments';
+import { createPayment, getPayment, getPaymentTimeline, listPayments } from '../api/payments';
 import { EmptyState } from '../components/EmptyState';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { PaymentTimeline } from '../components/PaymentTimeline';
 import { TableSkeleton } from '../components/TableSkeleton';
 
-const STORAGE_KEY = 'spm_recent_payment_ids';
 const FINAL_STATES = new Set(['SUCCEEDED', 'FAILED', 'MANUAL_REVIEW']);
-
-function loadRecentIds(): string[] {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    return raw ? (JSON.parse(raw) as string[]) : [];
-  } catch {
-    return [];
-  }
-}
-
-function saveRecentIds(ids: string[]) {
-  try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(ids.slice(0, 20)));
-  } catch {
-    // ignore storage errors
-  }
-}
 
 function getStateBadge(state: string) {
   const s = state.toUpperCase();
@@ -47,34 +29,20 @@ function formatAmount(amount: number, currency: string) {
 }
 
 export default function Payments() {
-  const [recentIds, setRecentIds] = useState<string[]>(loadRecentIds);
+  const queryClient = useQueryClient();
   const [searchId, setSearchId] = useState('');
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [amount, setAmount] = useState('50000');
   const [currency, setCurrency] = useState('RUB');
 
-  const addRecentId = (id: string) => {
-    setRecentIds((prev) => {
-      const next = [id, ...prev.filter((item) => item !== id)].slice(0, 20);
-      saveRecentIds(next);
-      return next;
-    });
-  };
-
   const { data: payments, isLoading, isError, error, refetch } = useQuery({
-    queryKey: ['payments', recentIds],
-    queryFn: async () => {
-      if (recentIds.length === 0) return [] as Payment[];
-      const results = await Promise.allSettled(recentIds.map((id) => getPayment(id)));
-      return results
-        .filter((r): r is PromiseFulfilledResult<Payment> => r.status === 'fulfilled')
-        .map((r) => r.value);
-    },
+    queryKey: ['payments'],
+    queryFn: () => listPayments(),
     refetchInterval: 5_000,
   });
 
   const {
-    data: selectedPayment,
+    data: paymentDetail,
     isLoading: isDetailLoading,
     isError: isDetailError,
     error: detailError,
@@ -94,10 +62,12 @@ export default function Payments() {
       FINAL_STATES.has(query.state.data?.payment.State ?? '') ? false : 2_000,
   });
 
+  const selectedPayment = timeline?.payment ?? paymentDetail;
+
   const createMutation = useMutation({
     mutationFn: () => {
       const parsedAmount = Number(amount);
-      if (!Number.isInteger(parsedAmount) || parsedAmount <= 0) {
+      if (!Number.isSafeInteger(parsedAmount) || parsedAmount <= 0) {
         throw new Error('Сумма должна быть положительным целым числом (в копейках)');
       }
       return createPayment(
@@ -106,7 +76,8 @@ export default function Payments() {
       );
     },
     onSuccess: (created) => {
-      addRecentId(created.ID);
+      queryClient.setQueryData(['payment', created.ID], created);
+      void queryClient.invalidateQueries({ queryKey: ['payments'] });
       setSelectedId(created.ID);
       toast.success(`Платёж ${created.ID.slice(0, 8)}… создан`);
     },
@@ -119,7 +90,6 @@ export default function Payments() {
     e.preventDefault();
     const id = searchId.trim();
     if (!id) return;
-    addRecentId(id);
     setSelectedId(id);
     setSearchId('');
   };

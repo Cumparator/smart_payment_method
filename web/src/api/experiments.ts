@@ -11,8 +11,8 @@ export interface StrategyMetric {
 
 export interface TimeSeriesPoint {
   time: string;
-  cheapest: number;
-  expected_cost: number;
+  cheapest: number | null;
+  expected_cost: number | null;
 }
 
 export interface ExperimentResult {

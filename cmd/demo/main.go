@@ -174,7 +174,7 @@ func light(status string) string {
 }
 
 // outage ломает самый загруженный канал и ждёт, пока предохранитель его отключит,
-// затем чинит и ждёт возвращения. Без эндпоинта аварии шаг пропускается.
+// затем чинит и ждёт возвращения.
 func (d *demo) outage(victim string) {
 	if victim == "" {
 		chs := d.channels()
@@ -186,7 +186,6 @@ func (d *demo) outage(victim string) {
 	}
 	if err := d.crash(victim, true); err != nil {
 		fmt.Printf("Не удалось сломать %s: %v\n", victim, err)
-		fmt.Println("Эндпоинт POST /channels/{id}/crash появится после влития SCRUM-32; шаг пропущен.")
 		return
 	}
 	fmt.Printf("Канал %s сломан. Ждём, пока предохранитель его отключит…\n", victim)

@@ -1,11 +1,14 @@
 import { apiFetch } from './clients';
 
 export interface ChannelStats {
-  total?: number;
-  approved?: number;
-  declined?: number;
-  errors?: number;
-  timeouts?: number;
+  attempts: number;
+  approved: number;
+  declined: number;
+  channel_errors: number;
+  started: number;
+  unknown: number;
+  cancelled: number;
+  in_flight: number;
 }
 
 export interface ChannelOverview {
@@ -13,6 +16,8 @@ export interface ChannelOverview {
   name: string;
   status: string;
   enabled: boolean;
+  down: boolean;
+  in_schedule: boolean;
   load: number;
   latency_ms: number;
   stats: ChannelStats;

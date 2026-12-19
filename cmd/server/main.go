@@ -117,6 +117,8 @@ func run(ctx context.Context, cfg config.Config, listener net.Listener, log *slo
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
+	mux.HandleFunc("GET /payments", h.ListPayments)
+	mux.HandleFunc("POST /experiments/run", h.RunExperiment)
 	mux.HandleFunc("POST /payments", h.CreatePayment)
 	mux.HandleFunc("GET /payments/{id}", h.GetPayment)
 	mux.HandleFunc("GET /payments/{id}/timeline", h.GetPaymentTimeline)

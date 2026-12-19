@@ -14,4 +14,4 @@ COPY --from=build /server /server
 COPY --from=build /migrate /migrate
 
 EXPOSE 8080
-CMD ["/bin/sh", "-c", "/migrate up && /server"]
+CMD ["/bin/sh", "-c", "/migrate up && exec /server"]

@@ -11,6 +11,10 @@ import (
 	"github.com/Cumparator/smart_payment_method/internal/store"
 )
 
+func (f fakeBackend) ListPayments(context.Context, bool) ([]payment.Payment, error) {
+	return []payment.Payment{}, f.err
+}
+
 type fakeBackend struct {
 	channels []store.ChannelOverview
 	timeline store.PaymentTimeline

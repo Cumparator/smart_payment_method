@@ -16,9 +16,9 @@ function getStatusMeta(status: string, enabled: boolean) {
       icon: AlertCircle,
     };
   }
-  if (s === 'HALF_OPEN' || s === 'DEGRADED') {
+  if (s === 'HALF_OPEN' || s === 'DEGRADED' || s === 'OFF_SCHEDULE') {
     return {
-      label: `${s} · Восстановление`,
+      label: s === 'OFF_SCHEDULE' ? 'Вне расписания' : `${s} · Восстановление`,
       badgeClass: 'bg-amber-50 text-amber-700 ring-1 ring-inset ring-amber-600/20',
       dotClass: 'bg-amber-500 ring-4 ring-amber-500/15',
       icon: AlertTriangle,
@@ -107,7 +107,8 @@ export default function Channels() {
       {!isLoading && !isError && channels && channels.length > 0 && (
         <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
           {channels.map((ch: ChannelOverview) => {
-            const meta = getStatusMeta(ch.status, ch.enabled);
+            const status = ch.down ? 'DOWN' : ch.in_schedule ? ch.status : 'OFF_SCHEDULE';
+            const meta = getStatusMeta(status, ch.enabled);
             const StatusIcon = meta.icon;
             const loadPct = formatLoadPercent(ch.load);
             const isPending =

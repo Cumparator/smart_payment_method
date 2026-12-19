@@ -82,7 +82,7 @@ export default function Comparison() {
             min={1}
             max={1000}
             value={seeds}
-            onChange={(e) => setSeeds(Math.max(1, Number(e.target.value) || 30))}
+            onChange={(e) => setSeeds(Math.min(1000, Math.max(1, Math.trunc(Number(e.target.value)) || 30)))}
             className="w-20 rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 font-mono text-sm text-zinc-900 focus:border-zinc-400 focus:outline-none"
             title="Количество seeds"
           />
@@ -185,10 +185,10 @@ export default function Comparison() {
                       {m.success_rate.toFixed(1)}%
                     </td>
                     <td className="px-5 py-3.5 font-mono text-zinc-700">
-                      {m.avg_fee_cents} коп
+                      {m.avg_fee_cents.toFixed(1)} коп
                     </td>
                     <td className="px-5 py-3.5 font-mono text-zinc-700">
-                      {m.avg_latency_ms} мс
+                      {Math.round(m.avg_latency_ms)} мс
                     </td>
                     <td className="px-5 py-3.5 font-mono text-zinc-700">
                       {m.timeout_rate.toFixed(1)}%

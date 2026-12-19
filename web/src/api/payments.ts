@@ -27,6 +27,10 @@ export function createPayment(body: CreatePaymentRequest, idempotencyKey: string
   });
 }
 
+export function listPayments(reconciliation = false) {
+  return apiFetch<Payment[]>(reconciliation ? '/payments?reconciliation=true' : '/payments');
+}
+
 export function getPayment(id: string) {
   return apiFetch<Payment>(`/payments/${encodeURIComponent(id)}`);
 }
